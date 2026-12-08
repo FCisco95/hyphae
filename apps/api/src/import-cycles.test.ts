@@ -22,7 +22,10 @@ function sources(dir: string): string[] {
 // re-exports, and an import() outside any function (a top-level await of one can stall a cycle).
 // An `import type`/`export type`, or one whose every named binding is `type`, is erased (no
 // verbatimModuleSyntax here); an import() inside a function runs later, so it cannot close a load
-// cycle.
+// cycle. A load-time import() whose target is not a plain literal (after parentheses) is recorded
+// as UNRESOLVED, and the graph test refuses it: the guard cannot see where it leads.
+const UNRESOLVED = "<unresolved import()>";
+
 function runtimeImports(text: string): string[] {
   const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
   const found: string[] = [];
@@ -47,14 +50,12 @@ function runtimeImports(text: string): string[] {
   }
   const atLoad = (node: ts.Node): void => {
     if (ts.isFunctionLike(node)) return;
-    if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments[0] &&
-      ts.isStringLiteralLike(node.arguments[0]) &&
-      node.arguments[0].text.startsWith(".")
-    )
-      found.push(node.arguments[0].text);
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      let target: ts.Expression | undefined = node.arguments[0];
+      while (target && ts.isParenthesizedExpression(target)) target = target.expression;
+      if (!target || !ts.isStringLiteralLike(target)) found.push(UNRESOLVED);
+      else if (target.text.startsWith(".")) found.push(target.text);
+    }
     ts.forEachChild(node, atLoad);
   };
   ts.forEachChild(file, atLoad);
@@ -68,11 +69,13 @@ function importGraph(files: string[], root: string): Map<string, string[]> {
     const from = relative(root, file).split(sep).join("/");
     const edges = runtimeImports(readFileSync(file, "utf8"))
       .map((spec) =>
-        relative(root, resolve(dirname(file), spec.replace(/\.js$/, ".ts")))
-          .split(sep)
-          .join("/"),
+        spec === UNRESOLVED
+          ? UNRESOLVED
+          : relative(root, resolve(dirname(file), spec.replace(/\.js$/, ".ts")))
+              .split(sep)
+              .join("/"),
       )
-      .filter((to) => known.has(to));
+      .filter((to) => to === UNRESOLVED || known.has(to));
     graph.set(from, edges);
   }
   return graph;
@@ -111,6 +114,12 @@ describe("the bot's import graph", () => {
     expect(cycleThrough(graph, "bot/index.ts")).toBeNull();
   });
 
+  it("can see where every load-time import leads", () => {
+    expect([...graph].filter(([, edges]) => edges.includes(UNRESOLVED)).map(([f]) => f)).toEqual(
+      [],
+    );
+  });
+
   it("keeps the effort and submit commands off the reward job runner", () => {
     for (const command of ["bot/commands/effort.ts", "bot/commands/submit.ts"]) {
       expect(graph.get(command)).toContain("jobs/reward-send.ts");
@@ -146,6 +155,9 @@ describe("the bot's import graph", () => {
       'export async function later() { return import("./later.js"); }',
       'const lazy = () => import("./lazy.js");',
       "const t = await import(`./t.js`);",
+      'const p = await import(("./p.js"));',
+      "const v = await import(name);",
+      'const w = await import("zod");',
       'import { z } from "zod";',
       'export { bot } from /* singleton */ "./h.js";',
       'import { type I, type J } from "./i.js";',
@@ -164,6 +176,8 @@ describe("the bot's import graph", () => {
       "./m.js",
       "./g.js",
       "./t.js",
+      "./p.js",
+      UNRESOLVED,
     ]);
     const cyclic = new Map([
       ["a", ["b"]],
