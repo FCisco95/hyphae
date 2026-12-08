@@ -1,6 +1,6 @@
 import { MemberRulesTestSchema, RulesTestResultSchema } from "@hyphae/core";
-import { communities, members, rulesTestPasses } from "@hyphae/db";
-import { and, eq } from "drizzle-orm";
+import { communities, epochs, members, rewardConfigs, rulesTestPasses } from "@hyphae/db";
+import { and, desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { memberRulesTest } from "../integrations/rules-test.js";
 import { grade, passesBefore, rulesTestFor } from "../payout/rules-test.js";
@@ -329,5 +329,124 @@ describe("the rules test on the web", () => {
     expect(await passes(member?.id as string)).toHaveLength(1);
     // The signed read still answers only for the signed wallet's own member.
     expect(await memberRulesTest(testDb.db, "MintW", SIGNED)).toMatchObject({ state: "member" });
+  });
+});
+
+describe("the rules test on the web, review round 1", () => {
+  // A database whose transactions wait for `release`, so a test can hold the write open.
+  function heldDb() {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const db = new Proxy(testDb.db, {
+      get(target, property, receiver) {
+        if (property === "transaction")
+          return async (...args: Parameters<typeof target.transaction>) => {
+            entered();
+            await held;
+            return target.transaction(...args);
+          };
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    return { db, release, waiting };
+  }
+  const routesOn = (db: typeof testDb.db, telegram: string) =>
+    memberRoutes({
+      db,
+      identity: {
+        verify: async () => DID,
+        currentUser: async () => ({
+          id: DID,
+          linked_accounts: [{ type: "telegram", telegram_user_id: telegram }],
+        }),
+      },
+      chatMember: async () => ({ status: "member" }),
+      rulesTestWeb: true,
+    });
+
+  it("answers only once the write is settled, even past the read deadline", async () => {
+    const { db, release, waiting } = heldDb();
+    const response = post(routesOn(db, "703"), { test_id: TEST.id, answers: RIGHT });
+    await waiting;
+    await new Promise((resolve) => setTimeout(resolve, 5500));
+    release();
+    const body = await json(await response, 200);
+    expect(body).toMatchObject({ state: "graded", passed: true, pass: { passed: true } });
+    const member = await memberOf(703n);
+    expect(await passes(member?.id as string)).toHaveLength(1);
+  }, 15_000);
+
+  it("rechecks the current test inside the write, so a rollover in between records nothing", async () => {
+    const [epoch] = await testDb.db
+      .select()
+      .from(epochs)
+      .where(eq(epochs.communityId, ids.MintW as string))
+      .orderBy(desc(epochs.index))
+      .limit(1);
+    const configId = epoch?.rewardConfigId as string;
+    const [config] = await testDb.db
+      .select()
+      .from(rewardConfigs)
+      .where(eq(rewardConfigs.id, configId));
+    const original = config?.payload;
+    const { db, release, waiting } = heldDb();
+    const response = post(routesOn(db, "704"), { test_id: TEST.id, answers: RIGHT });
+    await waiting;
+    await testDb.db
+      .update(rewardConfigs)
+      .set({ payload: buildRewardConfigPayload({ ...rubric, version: "9.9.9" }) })
+      .where(eq(rewardConfigs.id, configId));
+    try {
+      release();
+      expect((await json(await response, 200)).state).toBe("no_test");
+      expect(await memberOf(704n)).toBeUndefined();
+    } finally {
+      await testDb.db
+        .update(rewardConfigs)
+        .set({ payload: original })
+        .where(eq(rewardConfigs.id, configId));
+    }
+  });
+
+  const streamed = (chunks: string[], stall = false) =>
+    new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        if (!stall) controller.close();
+      },
+    });
+  const postStream = (body: ReadableStream<Uint8Array>) =>
+    app().request("/communities/MintW/rules-test", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+
+  it("caps a body sent without a length while reading it", async () => {
+    const response = await postStream(streamed(["[", "1,".repeat(1500), "1]"]));
+    expect(await json(response, 400)).toEqual({ error: "invalid_request" });
+  });
+
+  it("gives up on a body that stops arriving", async () => {
+    const started = Date.now();
+    const response = await postStream(streamed(['{"test_id":'], true));
+    expect(await json(response, 400)).toEqual({ error: "invalid_request" });
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 10_000);
+
+  it("keeps its own budget, so taking the test never limits the member read", async () => {
+    const routes = app();
+    for (let i = 0; i < 12; i++) await get(routes);
+    const me = await routes.request("/communities/MintW/me", {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(me.status).toBe(200);
   });
 });

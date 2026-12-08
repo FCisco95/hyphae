@@ -12,6 +12,7 @@ import { z } from "zod";
 import { isMemberStatus } from "../bot/membership.js";
 import { ensureMember } from "../member-journey/ensure-member.js";
 import { grade, recordPass } from "../payout/rules-test.js";
+import { withCommunityLock } from "../rewards/config.js";
 import { telegramIdentity } from "./identity.js";
 import { tokenBucket } from "./limits.js";
 import type { MemberIdentityProvider } from "./privy.js";
@@ -26,6 +27,8 @@ const GroupMembership = z
   .refine((value) => value.status !== "restricted" || value.is_member !== undefined);
 
 const MAX_ATTEMPT_BYTES = 2048;
+// How long a rules-test attempt's body may take to arrive.
+const BODY_DEADLINE_MS = 2000;
 // An attempt whose answers do not fit the current test: the caller's error, a 400.
 class InvalidAttempt extends Error {}
 
@@ -62,8 +65,15 @@ export function memberRoutes({
   now?: () => Date;
 }): Hono {
   const app = new Hono();
-  const ipAllowed = tokenBucket({ capacity: 30, refillPerMinute: 60 });
-  const subjectAllowed = tokenBucket({ capacity: 5, refillPerMinute: 20 });
+  // /me keeps its own budgets; the rules test has separate ones, so taking it never limits /me.
+  const meLimits = {
+    ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
+    subject: tokenBucket({ capacity: 5, refillPerMinute: 20 }),
+  };
+  const rulesLimits = {
+    ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
+    subject: tokenBucket({ capacity: 10, refillPerMinute: 30 }),
+  };
   const expectedWeb = webToken ? Buffer.from(webToken) : null;
   const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
   app.use("*", async (c, next) => {
@@ -77,11 +87,21 @@ export function memberRoutes({
   // The checks every member route shares, in order: the mint and no caller selector, the visitor's
   // budget, an optional body check, configuration, the verified token, the subject's budget; then,
   // within 5 seconds, the community, the provider's current Telegram link and current group
-  // membership. `work` builds the answer for a known community; null is a 404.
+  // membership. `work` builds the answer for a known community; null is a 404. It runs within the
+  // same 5 seconds, unless `settle` is set: then it runs after them, to the end, so a write's
+  // outcome is known before the reply.
   async function asMember<T>(
     c: Context,
     work: (found: Found) => Promise<T>,
-    precheck?: () => Promise<Response | undefined>,
+    {
+      limits,
+      precheck,
+      settle = false,
+    }: {
+      limits: { ip: (key: string) => boolean; subject: (key: string) => boolean };
+      precheck?: () => Promise<Response | undefined>;
+      settle?: boolean;
+    },
   ): Promise<Response> {
     const mint = c.req.param("mint") ?? "";
     if (!/^[A-Za-z0-9]{1,64}$/.test(mint) || new URL(c.req.url).search !== "")
@@ -97,7 +117,7 @@ export function memberRoutes({
     // This credential attests only the proxy visitor; the user's app-bound token is still required.
     const ip = trustedWeb ? c.req.header("x-hyphae-visitor") : c.req.header("fly-client-ip");
     const key = ipBucketKey(ip);
-    if (!ipAllowed(key)) return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
+    if (!limits.ip(key)) return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
     const refused = await precheck?.();
     if (refused) return refused;
     if (!identity || !chatMember) return c.json({ error: "unavailable" }, 503);
@@ -114,7 +134,7 @@ export function memberRoutes({
     } catch {
       return c.json({ error: "unauthorized" }, 401);
     }
-    if (!subjectAllowed(subject))
+    if (!limits.subject(subject))
       return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -127,7 +147,7 @@ export function memberRoutes({
     try {
       const result = await Promise.race([
         timeout,
-        (async () => {
+        (async (): Promise<{ value: T } | { found: Found } | null> => {
           const [community] = await db
             .select({
               id: communities.id,
@@ -144,16 +164,19 @@ export function memberRoutes({
             community: { mint: community.mint, name: community.name },
             as_of: now().toISOString(),
           };
-          const found = (caller: Caller): Found => ({
-            community: { id: community.id, mint: community.mint, name: community.name },
-            common,
-            caller,
-            signal: abort.signal,
-          });
+          const found = async (caller: Caller) => {
+            const f: Found = {
+              community: { id: community.id, mint: community.mint, name: community.name },
+              common,
+              caller,
+              signal: abort.signal,
+            };
+            return settle ? { found: f } : { value: await work(f) };
+          };
           const user = await identity.currentUser(subject, abort.signal);
           abort.signal.throwIfAborted();
           const telegramId = telegramIdentity(user, subject);
-          if (telegramId === null) return work(found({ state: "telegram_required" }));
+          if (telegramId === null) return found({ state: "telegram_required" });
           const group = GroupMembership.parse(
             await chatMember(community.chatId, telegramId, abort.signal),
           );
@@ -162,12 +185,14 @@ export function memberRoutes({
             group.is_member === undefined
               ? { status: group.status }
               : { status: group.status, is_member: group.is_member };
-          if (!isMemberStatus(status)) return work(found({ state: "join_required" }));
-          return work(found({ state: "group_member", telegramId }));
+          if (!isMemberStatus(status)) return found({ state: "join_required" });
+          return found({ state: "group_member", telegramId });
         })(),
       ]);
       if (!result) return c.json({ error: "not_found" }, 404);
-      return c.json(result);
+      if ("value" in result) return c.json(result.value);
+      clearTimeout(timer);
+      return c.json(await work({ ...result.found, signal: new AbortController().signal }));
     } catch (error) {
       if (error instanceof InvalidAttempt) return c.json({ error: "invalid_request" }, 400);
       return c.json({ error: "unavailable" }, 503);
@@ -196,63 +221,75 @@ export function memberRoutes({
   }
 
   app.get("/communities/:mint/me", (c) =>
-    asMember(c, async (found) => {
-      const { common, caller } = found;
-      if (caller.state !== "group_member")
-        return MemberAccountSchema.parse({ ...common, state: caller.state });
-      const member = await ownMember(found, caller.telegramId);
-      if (!member) return MemberAccountSchema.parse({ ...common, state: "member_not_registered" });
-      if (
-        (member.wallet === null) !== (member.method === null) ||
-        (member.wallet === null) !== (member.linkedAt === null)
-      )
-        throw new Error("member_unavailable");
-      // Only this caller's own member row, resolved from the verified token above.
-      const rulesTest = await rulesTestStatus(db, found.community.id, member.id);
-      found.signal.throwIfAborted();
-      return MemberAccountSchema.parse({
-        ...common,
-        state: "member",
-        wallet: { address: member.wallet, status: member.method ?? "none" },
-        rules_test: rulesTest,
-      });
-    }),
+    asMember(
+      c,
+      async (found) => {
+        const { common, caller } = found;
+        if (caller.state !== "group_member")
+          return MemberAccountSchema.parse({ ...common, state: caller.state });
+        const member = await ownMember(found, caller.telegramId);
+        if (!member)
+          return MemberAccountSchema.parse({ ...common, state: "member_not_registered" });
+        if (
+          (member.wallet === null) !== (member.method === null) ||
+          (member.wallet === null) !== (member.linkedAt === null)
+        )
+          throw new Error("member_unavailable");
+        // Only this caller's own member row, resolved from the verified token above.
+        const rulesTest = await rulesTestStatus(db, found.community.id, member.id);
+        found.signal.throwIfAborted();
+        return MemberAccountSchema.parse({
+          ...common,
+          state: "member",
+          wallet: { address: member.wallet, status: member.method ?? "none" },
+          rules_test: rulesTest,
+        });
+      },
+      { limits: meLimits },
+    ),
   );
 
   // The rules test on the web: the test /rules hands out in Telegram for the community's current
   // rules, for a member of its group. The questions go out without their answers.
   app.get("/communities/:mint/rules-test", (c) => {
     if (!rulesTestWeb) return c.json({ error: "not_enabled" }, 404);
-    return asMember(c, async (found) => {
-      const { common, caller } = found;
-      if (caller.state !== "group_member")
-        return MemberRulesTestSchema.parse({ ...common, state: caller.state });
-      const test = await currentRulesTest(db, found.community.id);
-      found.signal.throwIfAborted();
-      if (!test) return MemberRulesTestSchema.parse({ ...common, state: "no_test" });
-      const member = await ownMember(found, caller.telegramId);
-      const pass = member
-        ? await memberPass(db, {
-            communityId: found.community.id,
-            memberId: member.id,
-            testId: test.id,
-          })
-        : { passed: false, passed_at: null };
-      found.signal.throwIfAborted();
-      return MemberRulesTestSchema.parse({
-        ...common,
-        state: "ready",
-        test: {
-          id: test.id,
-          questions: test.questions.map((q) => ({ text: q.text, options: q.options })),
-        },
-        pass,
-      });
-    });
+    return asMember(
+      c,
+      async (found) => {
+        const { common, caller } = found;
+        if (caller.state !== "group_member")
+          return MemberRulesTestSchema.parse({ ...common, state: caller.state });
+        const test = await currentRulesTest(db, found.community.id);
+        found.signal.throwIfAborted();
+        if (!test) return MemberRulesTestSchema.parse({ ...common, state: "no_test" });
+        const member = await ownMember(found, caller.telegramId);
+        const pass = member
+          ? await memberPass(db, {
+              communityId: found.community.id,
+              memberId: member.id,
+              testId: test.id,
+            })
+          : { passed: false, passed_at: null };
+        found.signal.throwIfAborted();
+        return MemberRulesTestSchema.parse({
+          ...common,
+          state: "ready",
+          test: {
+            id: test.id,
+            questions: test.questions.map((q) => ({ text: q.text, options: q.options })),
+          },
+          pass,
+        });
+      },
+      { limits: rulesLimits },
+    );
   });
 
   // An attempt, graded as in Telegram: all answers right is a pass, recorded with recordPass for
   // the caller's own member row (created without a wallet, as /rules does for a group member).
+  // The test is read, graded and recorded in one transaction under the community lock, which
+  // epoch rollover also takes, so a pass is only ever of the test the current rules require; and
+  // the reply waits for that transaction, so it always tells what was recorded.
   app.post("/communities/:mint/rules-test", (c) => {
     if (!rulesTestWeb) return c.json({ error: "not_enabled" }, 404);
     let attempt: z.infer<typeof RulesTestAttemptSchema> | undefined;
@@ -260,83 +297,117 @@ export function memberRoutes({
       c,
       async (found) => {
         const { common, caller } = found;
-        if (!attempt) throw new Error("member_unavailable");
+        const answers = attempt?.answers;
+        if (!attempt || !answers) throw new Error("member_unavailable");
         if (caller.state !== "group_member")
           return RulesTestResultSchema.parse({ ...common, state: caller.state });
-        const test = await currentRulesTest(db, found.community.id);
-        found.signal.throwIfAborted();
-        if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
-        // Only the test for the community's current rules: a pass of another test is not evidence.
-        if (attempt.test_id !== test.id)
-          return RulesTestResultSchema.parse({ ...common, state: "stale" });
-        let graded: { correct: number; passed: boolean };
-        try {
-          graded = grade(test, attempt.answers);
-        } catch {
-          throw new InvalidAttempt();
-        }
-        let pass = { passed: false, passed_at: null as string | null };
-        if (graded.passed) {
-          const member = await ensureMember(db, {
-            communityId: found.community.id,
-            telegramUserId: caller.telegramId,
-            telegramUsername: null,
-          });
-          await recordPass(db, {
-            communityId: found.community.id,
-            memberId: member.id,
-            testId: test.id,
-          });
-          pass = await memberPass(db, {
-            communityId: found.community.id,
-            memberId: member.id,
-            testId: test.id,
-          });
-        } else {
-          const member = await ownMember(found, caller.telegramId);
-          if (member)
-            pass = await memberPass(db, {
-              communityId: found.community.id,
-              memberId: member.id,
-              testId: test.id,
+        const communityId = found.community.id;
+        const telegramUserId = caller.telegramId;
+        const testId = attempt.test_id;
+        return withCommunityLock(db, communityId, {}, async (tx) => {
+          const test = await currentRulesTest(tx, communityId);
+          if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
+          // Only the test for the current rules: a pass of another test is not evidence.
+          if (testId !== test.id) return RulesTestResultSchema.parse({ ...common, state: "stale" });
+          let graded: { correct: number; passed: boolean };
+          try {
+            graded = grade(test, answers);
+          } catch {
+            throw new InvalidAttempt();
+          }
+          let memberId: string | undefined;
+          if (graded.passed) {
+            const member = await ensureMember(tx, {
+              communityId,
+              telegramUserId,
+              telegramUsername: null,
             });
-        }
-        const answers = attempt.answers;
-        return RulesTestResultSchema.parse({
-          ...common,
-          state: "graded",
-          correct: graded.correct,
-          total: test.questions.length,
-          passed: graded.passed,
-          review: test.questions.map((q, i) => ({
-            correct: answers[i] === q.answer,
-            answer: q.options[q.answer],
-            why: q.why,
-          })),
-          pass,
+            await recordPass(tx, { communityId, memberId: member.id, testId: test.id });
+            memberId = member.id;
+          } else {
+            const [member] = await tx
+              .select({ id: members.id })
+              .from(members)
+              .where(
+                and(
+                  eq(members.communityId, communityId),
+                  eq(members.telegramUserId, telegramUserId),
+                ),
+              )
+              .limit(1);
+            memberId = member?.id;
+          }
+          const pass = memberId
+            ? await memberPass(tx, { communityId, memberId, testId: test.id })
+            : { passed: false, passed_at: null };
+          return RulesTestResultSchema.parse({
+            ...common,
+            state: "graded",
+            correct: graded.correct,
+            total: test.questions.length,
+            passed: graded.passed,
+            review: test.questions.map((q, i) => ({
+              correct: answers[i] === q.answer,
+              answer: q.options[q.answer],
+              why: q.why,
+            })),
+            pass,
+          });
         });
       },
-      async () => {
-        const type = c.req.header("content-type") ?? "";
-        if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(type))
-          return c.json({ error: "invalid_request" }, 400);
-        const length = Number(c.req.header("content-length") ?? "0");
-        if (length > MAX_ATTEMPT_BYTES) return c.json({ error: "invalid_request" }, 400);
-        const text = await c.req.text();
-        if (Buffer.byteLength(text) > MAX_ATTEMPT_BYTES)
-          return c.json({ error: "invalid_request" }, 400);
-        let body: unknown;
-        try {
-          body = JSON.parse(text);
-        } catch {
-          return c.json({ error: "invalid_request" }, 400);
-        }
-        const parsed = RulesTestAttemptSchema.safeParse(body);
-        if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
-        attempt = parsed.data;
-        return undefined;
+      {
+        limits: rulesLimits,
+        settle: true,
+        precheck: async () => {
+          const refuse = () => c.json({ error: "invalid_request" }, 400);
+          const type = c.req.header("content-type") ?? "";
+          if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(type)) return refuse();
+          const length = c.req.header("content-length");
+          if (length !== undefined && !(Number(length) <= MAX_ATTEMPT_BYTES)) return refuse();
+          const text = await boundedBody(c.req.raw.body);
+          if (text === null) return refuse();
+          let body: unknown;
+          try {
+            body = JSON.parse(text);
+          } catch {
+            return refuse();
+          }
+          const parsed = RulesTestAttemptSchema.safeParse(body);
+          if (!parsed.success) return refuse();
+          attempt = parsed.data;
+          return undefined;
+        },
       },
     );
   });
   return app;
+}
+
+// The body as text, read to at most MAX_ATTEMPT_BYTES within BODY_DEADLINE_MS, whatever its
+// declared length; null when it is missing, longer, slower or not UTF-8.
+async function boundedBody(body: ReadableStream<Uint8Array> | null): Promise<string | null> {
+  if (!body) return null;
+  const reader = body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), BODY_DEADLINE_MS);
+  });
+  const read = (async () => {
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_ATTEMPT_BYTES) return null;
+      chunks.push(value);
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  })().catch(() => null);
+  try {
+    return await Promise.race([read, late]);
+  } finally {
+    clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
 }
