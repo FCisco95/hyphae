@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -14,7 +15,7 @@ function sources(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) return sources(path);
-    return /\.ts$/.test(entry.name) && !/\.test\.ts$/.test(entry.name) ? [path] : [];
+    return /\.[mc]?ts$/.test(entry.name) && !/\.test\.[mc]?ts$/.test(entry.name) ? [path] : [];
   });
 }
 
@@ -71,7 +72,13 @@ function importGraph(files: string[], root: string): Map<string, string[]> {
       .map((spec) =>
         spec === UNRESOLVED
           ? UNRESOLVED
-          : relative(root, resolve(dirname(file), spec.replace(/\.js$/, ".ts")))
+          : relative(
+              root,
+              resolve(
+                dirname(file),
+                spec.replace(/\.(m|c)?js$/, (_, kind = "") => `.${kind}ts`),
+              ),
+            )
               .split(sep)
               .join("/"),
       )
@@ -112,6 +119,26 @@ describe("the bot's import graph", () => {
   it("never loads bot/index.ts back from a module it loads", () => {
     expect(graph.get("bot/index.ts")?.length).toBeGreaterThan(10);
     expect(cycleThrough(graph, "bot/index.ts")).toBeNull();
+  });
+
+  it("follows .mts and .cts modules too", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      mkdirSync(join(dir, "bot", "commands"), { recursive: true });
+      writeFileSync(join(dir, "bot", "index.ts"), 'import "./commands/effort.js";');
+      writeFileSync(join(dir, "bot", "commands", "effort.ts"), 'import "../bridge.mjs";');
+      writeFileSync(join(dir, "bot", "bridge.mts"), 'export { x } from "./tail.cjs";');
+      writeFileSync(join(dir, "bot", "tail.cts"), 'export { bot } from "./index.js";');
+      expect(cycleThrough(importGraph(sources(dir), dir), "bot/index.ts")).toEqual([
+        "bot/index.ts",
+        "bot/commands/effort.ts",
+        "bot/bridge.mts",
+        "bot/tail.cts",
+        "bot/index.ts",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("can see where every load-time import leads", () => {
