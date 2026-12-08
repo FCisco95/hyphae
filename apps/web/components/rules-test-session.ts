@@ -11,12 +11,13 @@ async function call(
   init: RequestInit,
   parse: (value: unknown) => RulesTestViewState | null,
   community: string,
+  timeoutMs = 6500,
 ): Promise<RulesTestViewState> {
   const abort = new AbortController();
   const cancel = () => abort.abort();
   signal.addEventListener("abort", cancel, { once: true });
   if (signal.aborted) cancel();
-  const timer = setTimeout(cancel, 6500);
+  const timer = setTimeout(cancel, timeoutMs);
   try {
     const response = await fetch(endpoint(mint), {
       ...init,
@@ -79,5 +80,7 @@ export function submitRulesTestAttempt(
       return { kind: result.state };
     },
     mint,
+    // Longer than the proxy's 12 s wait for the api (lib/member-api.ts), with room for transit.
+    16_000,
   );
 }
