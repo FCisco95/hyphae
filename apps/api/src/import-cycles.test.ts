@@ -18,10 +18,11 @@ function sources(dir: string): string[] {
   });
 }
 
-// Static imports and re-exports that run at load time, read with TypeScript's own parser. An
-// `import type`/`export type`, or one whose every named binding is `type`, is erased (no
-// verbatimModuleSyntax here); a dynamic import() does not load at import time, so it cannot close
-// a load cycle.
+// The imports that run when a module loads, read with TypeScript's own parser: static imports and
+// re-exports, and an import() outside any function (a top-level await of one can stall a cycle).
+// An `import type`/`export type`, or one whose every named binding is `type`, is erased (no
+// verbatimModuleSyntax here); an import() inside a function runs later, so it cannot close a load
+// cycle.
 function runtimeImports(text: string): string[] {
   const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
   const found: string[] = [];
@@ -44,6 +45,19 @@ function runtimeImports(text: string): string[] {
     }
     if (spec && ts.isStringLiteral(spec) && spec.text.startsWith(".")) found.push(spec.text);
   }
+  const atLoad = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node)) return;
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments[0] &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      node.arguments[0].text.startsWith(".")
+    )
+      found.push(node.arguments[0].text);
+    ts.forEachChild(node, atLoad);
+  };
+  ts.forEachChild(file, atLoad);
   return found;
 }
 
@@ -129,6 +143,8 @@ describe("the bot's import graph", () => {
       'export type { F } from "./f.js";',
       'import "./side.js";',
       'const g = await import("./g.js");',
+      'export async function later() { return import("./later.js"); }',
+      'const lazy = () => import("./lazy.js");',
       'import { z } from "zod";',
       'export { bot } from /* singleton */ "./h.js";',
       'import { type I, type J } from "./i.js";',
@@ -145,6 +161,7 @@ describe("the bot's import graph", () => {
       "./h.js",
       "./k.js",
       "./m.js",
+      "./g.js",
     ]);
     const cyclic = new Map([
       ["a", ["b"]],
