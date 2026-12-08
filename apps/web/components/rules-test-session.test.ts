@@ -33,6 +33,8 @@ describe("the rules test page's calls", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(seen.signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1_000);
+    // Aborted, the page reads the record back (which hangs here too) before giving up.
+    await vi.advanceTimersByTimeAsync(6_500);
     expect(await result).toEqual({ kind: "unavailable" });
     expect(seen.signal?.aborted).toBe(true);
   });
@@ -44,5 +46,67 @@ describe("the rules test page's calls", () => {
     await vi.advanceTimersByTimeAsync(6_500);
     expect(await result).toEqual({ kind: "unavailable" });
     expect(seen.signal?.aborted).toBe(true);
+  });
+});
+
+describe("an attempt whose outcome is not confirmed", () => {
+  const test = { id: "fixture-1", questions: [{ text: "Q?", options: ["a", "b"] }] };
+  const ready = (passed: boolean) => ({
+    community: { mint: "MintA", name: "Fixture" },
+    as_of: "2026-10-09T12:00:00.000Z",
+    state: "ready",
+    test,
+    pass: passed
+      ? { passed: true, passed_at: "2026-10-09T12:00:00.000000Z" }
+      : { passed: false, passed_at: null },
+  });
+  const attempt = { test_id: "fixture-1", answers: [0] };
+
+  it.each([503, 504, 429])(
+    "reads the stored pass back after a %s, and shows it",
+    async (status) => {
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+        calls.push(init.method ?? "GET");
+        return init.method === "POST"
+          ? Response.json({ error: "unavailable" }, { status })
+          : Response.json(ready(true));
+      });
+      const state = await submitRulesTestAttempt(
+        "MintA",
+        attempt,
+        test,
+        new AbortController().signal,
+      );
+      expect(calls).toEqual(["POST", "GET"]);
+      expect(state).toEqual({
+        kind: "ready",
+        test,
+        pass: { passed: true, passed_at: "2026-10-09T12:00:00.000000Z" },
+      });
+    },
+  );
+
+  it("stays unavailable when nothing was stored", async () => {
+    vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) =>
+      init.method === "POST"
+        ? Response.json({ error: "unavailable" }, { status: 503 })
+        : Response.json(ready(false)),
+    );
+    expect(
+      await submitRulesTestAttempt("MintA", attempt, test, new AbortController().signal),
+    ).toEqual({ kind: "unavailable" });
+  });
+
+  it("does not read back after a refusal that cannot have stored anything", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+      calls.push(init.method ?? "GET");
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    });
+    expect(
+      await submitRulesTestAttempt("MintA", attempt, test, new AbortController().signal),
+    ).toEqual({ kind: "logged_out" });
+    expect(calls).toEqual(["POST"]);
   });
 });

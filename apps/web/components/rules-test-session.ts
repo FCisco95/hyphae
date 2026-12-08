@@ -56,7 +56,22 @@ export function readRulesTestState(mint: string, signal: AbortSignal): Promise<R
   );
 }
 
-export function submitRulesTestAttempt(
+// An attempt that fails without a refusal (a timeout, a 5xx, a lost reply) may still have been
+// recorded, so the page reads the member's record back: a stored pass is shown as passed, never
+// as unavailable.
+export async function submitRulesTestAttempt(
+  mint: string,
+  attempt: RulesTestAttempt,
+  test: Extract<RulesTestViewState, { kind: "ready" }>["test"],
+  signal: AbortSignal,
+): Promise<RulesTestViewState> {
+  const result = await postAttempt(mint, attempt, test, signal);
+  if (result.kind !== "unavailable" || signal.aborted) return result;
+  const back = await readRulesTestState(mint, signal);
+  return back.kind === "ready" && back.pass.passed ? back : result;
+}
+
+function postAttempt(
   mint: string,
   attempt: RulesTestAttempt,
   test: Extract<RulesTestViewState, { kind: "ready" }>["test"],
