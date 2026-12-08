@@ -1,4 +1,21 @@
-import { MemberAccountSchema } from "@hyphae/core";
+import {
+  MemberAccountSchema,
+  MemberRulesTestSchema,
+  type RulesTestAttempt,
+  RulesTestResultSchema,
+} from "@hyphae/core";
+
+type Credentials = {
+  mint: string;
+  token: string;
+  apiUrl: string;
+  signal?: AbortSignal;
+  webToken?: string;
+  visitor?: string;
+};
+type Outcome = { status: number; body: unknown };
+// A validated success body, or null: every schema here carries the community it answers for.
+type Parse = (value: unknown) => { community: { mint: string } } | null;
 
 const unavailable = () => ({ status: 503, body: { error: "unavailable" } });
 const failures: Record<number, string> = {
@@ -9,21 +26,25 @@ const failures: Record<number, string> = {
   503: "unavailable",
 };
 
-export async function readPrivateMember({
+// One authenticated call to the member API: the web host is the only caller, the browser never
+// sees the upstream URL or the access credential. Every failure is reduced to a fixed error.
+async function callMemberApi({
   mint,
   token,
   apiUrl,
   signal,
   webToken,
   visitor,
-}: {
-  mint: string;
-  token: string;
-  apiUrl: string;
-  signal?: AbortSignal;
-  webToken?: string;
-  visitor?: string;
-}): Promise<{ status: number; body: unknown }> {
+  path,
+  post,
+  parse,
+  maxBytes,
+}: Credentials & {
+  path: string;
+  post?: unknown;
+  parse: Parse;
+  maxBytes: number;
+}): Promise<Outcome> {
   const abort = new AbortController();
   const cancel = () => abort.abort();
   signal?.addEventListener("abort", cancel, { once: true });
@@ -51,9 +72,11 @@ export async function readPrivateMember({
       headers["x-hyphae-web-token"] = webToken;
       headers["x-hyphae-visitor"] = visitor;
     }
+    if (post !== undefined) headers["Content-Type"] = "application/json";
     const upstream = await fetch(
-      `${url.origin}/member/v1/communities/${encodeURIComponent(mint)}/me`,
+      `${url.origin}/member/v1/communities/${encodeURIComponent(mint)}/${path}`,
       {
+        ...(post !== undefined ? { method: "POST", body: JSON.stringify(post) } : {}),
         headers,
         cache: "no-store",
         redirect: "error",
@@ -74,7 +97,7 @@ export async function readPrivateMember({
         const { done, value } = await reader.read();
         if (done) break;
         bytes += value.byteLength;
-        if (bytes > 16384) throw new Error("member_unavailable");
+        if (bytes > maxBytes) throw new Error("member_unavailable");
         chunks.push(value);
       }
     } finally {
@@ -86,9 +109,9 @@ export async function readPrivateMember({
       data.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    const parsed = MemberAccountSchema.safeParse(JSON.parse(new TextDecoder().decode(data)));
-    if (!parsed.success || parsed.data.community.mint !== mint) return unavailable();
-    return { status: 200, body: parsed.data };
+    const parsed = parse(JSON.parse(new TextDecoder().decode(data)));
+    if (!parsed || parsed.community.mint !== mint) return unavailable();
+    return { status: 200, body: parsed };
   } catch {
     return unavailable();
   } finally {
@@ -96,4 +119,42 @@ export async function readPrivateMember({
     signal?.removeEventListener("abort", cancel);
     abort.abort();
   }
+}
+
+const accountOf: Parse = (value) => {
+  const parsed = MemberAccountSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+};
+const rulesTestOf: Parse = (value) => {
+  const parsed = MemberRulesTestSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+};
+const rulesResultOf: Parse = (value) => {
+  const parsed = RulesTestResultSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+};
+
+export function readPrivateMember(
+  options: Credentials,
+): Promise<{ status: number; body: unknown }> {
+  return callMemberApi({ ...options, path: "me", parse: accountOf, maxBytes: 16384 });
+}
+
+// The rules test: the questions without their answers, then a graded attempt. An API that has the
+// feature off answers 404, which reaches the browser as the same not_found as an unknown mint.
+export function readMemberRulesTest(options: Credentials): Promise<Outcome> {
+  return callMemberApi({ ...options, path: "rules-test", parse: rulesTestOf, maxBytes: 32768 });
+}
+
+export function submitMemberRulesTest(
+  options: Credentials & { attempt: RulesTestAttempt },
+): Promise<Outcome> {
+  const { attempt, ...credentials } = options;
+  return callMemberApi({
+    ...credentials,
+    path: "rules-test",
+    post: attempt,
+    parse: rulesResultOf,
+    maxBytes: 32768,
+  });
 }

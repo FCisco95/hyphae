@@ -2203,3 +2203,70 @@ td:first-child {
 .operator-raids li {
   padding: 0.4rem 0;
 }
+
+/* ---------- rules test on the web ---------- */
+.rules-test-question {
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+.rules-test-legend {
+  max-width: 100%;
+  margin-bottom: 16px;
+  padding: 0;
+  font-size: var(--step-1);
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.rules-test-legend:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 4px;
+}
+.rules-test-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-height: 44px;
+  margin: 0 0 8px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--rule);
+  border-radius: var(--radius);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.rules-test-option:hover,
+.rules-test-option:has(input:checked) {
+  border-color: var(--ink);
+}
+.rules-test-option:has(input:focus-visible) {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.rules-test-option input {
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0.2rem 0 0;
+  accent-color: var(--ink);
+}
+.rules-test h2:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 4px;
+}
+.rules-test-review {
+  margin: 24px 0 0;
+  padding-left: 1.5rem;
+}
+.rules-test-review li {
+  margin-bottom: 24px;
+  padding-left: 4px;
+  overflow-wrap: anywhere;
+}
+.rules-test-review li p {
+  margin: 0 0 4px;
+}
+.rules-test-review-question {
+  font-weight: 650;
+}
