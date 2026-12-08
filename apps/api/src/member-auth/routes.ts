@@ -37,6 +37,22 @@ const WRITE_BUDGET_MS = 2500;
 const WRITE_LOCK_MS = 1500;
 const WRITE_STATEMENT_MS = 2000;
 const WRITE_CONCURRENCY = 4;
+// At most this many rules-test reads hold a connection at once, apart from the attempts.
+const READ_CONCURRENCY = 4;
+
+function permits(size: number): { take: () => boolean; give: () => void } {
+  let held = 0;
+  return {
+    take: () => {
+      if (held >= size) return false;
+      held += 1;
+      return true;
+    },
+    give: () => {
+      held -= 1;
+    },
+  };
+}
 
 type Common = { community: { mint: string; name: string }; as_of: string };
 // What the signed-in caller is in the selected community, resolved only from the verified token.
@@ -76,12 +92,19 @@ export function memberRoutes({
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 5, refillPerMinute: 20 }),
   };
-  // Attempts holding a permit (asMember): each may hold a database connection.
-  let attempts = 0;
-  const rulesLimits = {
+  // The rules test's reads and attempts each have their own budgets and in-flight permits (each
+  // request in flight may hold a database connection), so spent attempts never block reading the
+  // record back, and neither ever limits /me.
+  const rulesReadLimits = {
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 10, refillPerMinute: 30 }),
   };
+  const rulesWriteLimits = {
+    ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
+    subject: tokenBucket({ capacity: 10, refillPerMinute: 30 }),
+  };
+  const readPermits = permits(READ_CONCURRENCY);
+  const writePermits = permits(WRITE_CONCURRENCY);
   const expectedWeb = webToken ? Buffer.from(webToken) : null;
   const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
   app.use("*", async (c, next) => {
@@ -303,7 +326,7 @@ export function memberRoutes({
           pass,
         });
       },
-      { limits: rulesLimits },
+      { limits: rulesReadLimits, permit: readPermits },
     );
   });
 
@@ -391,18 +414,9 @@ export function memberRoutes({
         });
       },
       {
-        limits: rulesLimits,
+        limits: rulesWriteLimits,
         settle: true,
-        permit: {
-          take: () => {
-            if (attempts >= WRITE_CONCURRENCY) return false;
-            attempts += 1;
-            return true;
-          },
-          give: () => {
-            attempts -= 1;
-          },
-        },
+        permit: writePermits,
         precheck: async () => {
           const refuse = () => c.json({ error: "invalid_request" }, 400);
           const type = c.req.header("content-type") ?? "";

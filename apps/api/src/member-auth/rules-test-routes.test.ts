@@ -500,3 +500,49 @@ describe("the rules test on the web, review round 1", () => {
     expect(me.status).toBe(200);
   });
 });
+
+describe("the rules test on the web, review round 5", () => {
+  const routesWith = (chatMember: () => Promise<{ status: string }>, telegram = "708") =>
+    memberRoutes({
+      db: testDb.db,
+      identity: {
+        verify: async () => DID,
+        currentUser: async () => ({
+          id: DID,
+          linked_accounts: [{ type: "telegram", telegram_user_id: telegram }],
+        }),
+      },
+      chatMember,
+      rulesTestWeb: true,
+    });
+
+  it("keeps reading the record after the attempts' budget is spent", async () => {
+    const routes = routesWith(async () => ({ status: "member" }));
+    let limited = false;
+    for (let i = 0; i < 30 && !limited; i++)
+      limited = (await post(routes, { test_id: TEST.id, answers: WRONG })).status === 429;
+    expect(limited).toBe(true);
+    expect((await get(routes)).status).toBe(200);
+  });
+
+  it("lets only a few reads wait at once, each holding its place until its work ends", async () => {
+    const pending: (() => void)[] = [];
+    let hang = true;
+    const routes = routesWith(() =>
+      hang
+        ? new Promise((resolve) => pending.push(() => resolve({ status: "member" })))
+        : Promise.resolve({ status: "member" }),
+    );
+    const stuck = [0, 1, 2, 3].map(() => get(routes));
+    for (const response of await Promise.all(stuck)) expect(response.status).toBe(503);
+    hang = false;
+    expect((await get(routes)).status).toBe(429);
+    const me = await routes.request("/communities/MintW/me", {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(me.status).toBe(200);
+    for (const resolve of pending) resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await get(routes)).status).toBe(200);
+  }, 15_000);
+});
