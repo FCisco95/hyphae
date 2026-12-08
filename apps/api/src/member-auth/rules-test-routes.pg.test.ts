@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { communities, createDb, members } from "@hyphae/db";
+import { communities, createDb, members, rulesTestPasses } from "@hyphae/db";
+import { eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { memberRulesTest } from "../integrations/rules-test.js";
@@ -100,5 +101,75 @@ describe("the web rules test on Postgres", () => {
       rules_test: { passed: true, passed_at: body.pass.passed_at },
     });
     expect((await (await attempt()).json()).pass.passed_at).toBe(body.pass.passed_at);
+  });
+
+  it("gives up on a held community lock in time, recording nothing", async () => {
+    const [community] = await db
+      .insert(communities)
+      .values({
+        mint: `RulesLock${randomUUID().slice(0, 8)}`,
+        name: "Rules lock pg",
+        telegramChatId: -BigInt(`0x${randomBytes(6).toString("hex")}`) - 1n,
+        adminTelegramUserId: 7n,
+        rubricVersion: rubric.version,
+        rubric,
+      })
+      .returning();
+    if (!community) throw new Error("seed: community");
+    await bootstrapRewardEpochs(
+      db,
+      {
+        communityId: community.id,
+        payload: buildRewardConfigPayload(rubric),
+        opensAt: T0,
+        proposedBy: "test",
+      },
+      { clock: later(-3_600_000) },
+    );
+    const routes = memberRoutes({
+      db,
+      identity: {
+        verify: async () => "did:privy:fixture",
+        currentUser: async () => ({
+          id: "did:privy:fixture",
+          linked_accounts: [{ type: "telegram", telegram_user_id: "2" }],
+        }),
+      },
+      chatMember: async () => ({ status: "member" }),
+      rulesTestWeb: true,
+    });
+    let locked!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const holder = db.transaction(async (tx) => {
+      await tx
+        .select({ id: communities.id })
+        .from(communities)
+        .where(eq(communities.id, community.id))
+        .for("no key update");
+      locked();
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+    });
+    await holding;
+    const started = Date.now();
+    const response = await routes.request(`/communities/${community.mint}/rules-test`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer fixture.payload.signature",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ test_id: TEST.id, answers: TEST.questions.map((q) => q.answer) }),
+    });
+    expect(response.status).toBe(503);
+    expect(Date.now() - started).toBeLessThan(3500);
+    await holder;
+    const written = await db
+      .select()
+      .from(rulesTestPasses)
+      .where(eq(rulesTestPasses.communityId, community.id));
+    expect(written).toEqual([]);
+    const [created] = await db.select().from(members).where(eq(members.communityId, community.id));
+    expect(created).toBeUndefined();
   });
 });

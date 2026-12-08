@@ -370,17 +370,39 @@ describe("the rules test on the web, review round 1", () => {
       rulesTestWeb: true,
     });
 
-  it("answers only once the write is settled, even past the read deadline", async () => {
+  it("answers only once the write has settled, after the sign-in deadline", async () => {
     const { db, release, waiting } = heldDb();
     const response = post(routesOn(db, "703"), { test_id: TEST.id, answers: RIGHT });
     await waiting;
-    await new Promise((resolve) => setTimeout(resolve, 5500));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     release();
     const body = await json(await response, 200);
     expect(body).toMatchObject({ state: "graded", passed: true, pass: { passed: true } });
     const member = await memberOf(703n);
     expect(await passes(member?.id as string)).toHaveLength(1);
-  }, 15_000);
+  });
+
+  it("rolls back a write that overruns its budget and says unavailable, so nothing is recorded", async () => {
+    const { db, release, waiting } = heldDb();
+    const response = post(routesOn(db, "705"), { test_id: TEST.id, answers: RIGHT });
+    await waiting;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    release();
+    expect(await json(await response, 503)).toEqual({ error: "unavailable" });
+    expect(await memberOf(705n)).toBeUndefined();
+  }, 10_000);
+
+  it("lets only a few attempts wait for the database at once", async () => {
+    const { db, release, waiting } = heldDb();
+    const routes = routesOn(db, "706");
+    const first = [0, 1, 2, 3].map(() => post(routes, { test_id: TEST.id, answers: WRONG }));
+    await waiting;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const fifth = await post(routes, { test_id: TEST.id, answers: WRONG });
+    expect(fifth.status).toBe(429);
+    release();
+    for (const response of await Promise.all(first)) expect(response.status).toBe(200);
+  });
 
   it("rechecks the current test inside the write, so a rollover in between records nothing", async () => {
     const [epoch] = await testDb.db

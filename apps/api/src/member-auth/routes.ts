@@ -6,13 +6,12 @@ import {
   RulesTestResultSchema,
 } from "@hyphae/core";
 import { communities, type Db, members } from "@hyphae/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { isMemberStatus } from "../bot/membership.js";
 import { ensureMember } from "../member-journey/ensure-member.js";
 import { grade, recordPass } from "../payout/rules-test.js";
-import { withCommunityLock } from "../rewards/config.js";
 import { telegramIdentity } from "./identity.js";
 import { tokenBucket } from "./limits.js";
 import type { MemberIdentityProvider } from "./privy.js";
@@ -31,6 +30,15 @@ const MAX_ATTEMPT_BYTES = 2048;
 const BODY_DEADLINE_MS = 2000;
 // An attempt whose answers do not fit the current test: the caller's error, a 400.
 class InvalidAttempt extends Error {}
+// Too many attempts already waiting for the database in this process: a 429.
+class Busy extends Error {}
+// An attempt's write: at most this long from its start to its commit, else it rolls back; the
+// community lock is waited for at most WRITE_LOCK_MS and any statement runs at most
+// WRITE_STATEMENT_MS. At most WRITE_CONCURRENCY attempts hold a connection at once.
+const WRITE_BUDGET_MS = 2500;
+const WRITE_LOCK_MS = 1500;
+const WRITE_STATEMENT_MS = 2000;
+const WRITE_CONCURRENCY = 4;
 
 type Common = { community: { mint: string; name: string }; as_of: string };
 // What the signed-in caller is in the selected community, resolved only from the verified token.
@@ -70,6 +78,7 @@ export function memberRoutes({
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 5, refillPerMinute: 20 }),
   };
+  let writing = 0;
   const rulesLimits = {
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 10, refillPerMinute: 30 }),
@@ -195,6 +204,8 @@ export function memberRoutes({
       return c.json(await work({ ...result.found, signal: new AbortController().signal }));
     } catch (error) {
       if (error instanceof InvalidAttempt) return c.json({ error: "invalid_request" }, 400);
+      if (error instanceof Busy)
+        return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
       return c.json({ error: "unavailable" }, 503);
     } finally {
       clearTimeout(timer);
@@ -304,56 +315,76 @@ export function memberRoutes({
         const communityId = found.community.id;
         const telegramUserId = caller.telegramId;
         const testId = attempt.test_id;
-        return withCommunityLock(db, communityId, {}, async (tx) => {
-          const test = await currentRulesTest(tx, communityId);
-          if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
-          // Only the test for the current rules: a pass of another test is not evidence.
-          if (testId !== test.id) return RulesTestResultSchema.parse({ ...common, state: "stale" });
-          let graded: { correct: number; passed: boolean };
-          try {
-            graded = grade(test, answers);
-          } catch {
-            throw new InvalidAttempt();
-          }
-          let memberId: string | undefined;
-          if (graded.passed) {
-            const member = await ensureMember(tx, {
-              communityId,
-              telegramUserId,
-              telegramUsername: null,
+        if (writing >= WRITE_CONCURRENCY) throw new Busy();
+        writing += 1;
+        const started = Date.now();
+        try {
+          return await db.transaction(async (tx) => {
+            await tx.execute(sql.raw(`set local lock_timeout = '${WRITE_LOCK_MS}ms'`));
+            await tx.execute(sql.raw(`set local statement_timeout = '${WRITE_STATEMENT_MS}ms'`));
+            // The community lock withCommunityLock takes, and epoch rollover with it.
+            const [locked] = await tx
+              .select({ id: communities.id })
+              .from(communities)
+              .where(eq(communities.id, communityId))
+              .for("no key update");
+            if (!locked) throw new Error("member_unavailable");
+            const test = await currentRulesTest(tx, communityId);
+            if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
+            // Only the test for the current rules: a pass of another test is not evidence.
+            if (testId !== test.id)
+              return RulesTestResultSchema.parse({ ...common, state: "stale" });
+            let graded: { correct: number; passed: boolean };
+            try {
+              graded = grade(test, answers);
+            } catch {
+              throw new InvalidAttempt();
+            }
+            let memberId: string | undefined;
+            if (graded.passed) {
+              const member = await ensureMember(tx, {
+                communityId,
+                telegramUserId,
+                telegramUsername: null,
+              });
+              await recordPass(tx, { communityId, memberId: member.id, testId: test.id });
+              memberId = member.id;
+            } else {
+              const [member] = await tx
+                .select({ id: members.id })
+                .from(members)
+                .where(
+                  and(
+                    eq(members.communityId, communityId),
+                    eq(members.telegramUserId, telegramUserId),
+                  ),
+                )
+                .limit(1);
+              memberId = member?.id;
+            }
+            const pass = memberId
+              ? await memberPass(tx, { communityId, memberId, testId: test.id })
+              : { passed: false, passed_at: null };
+            // Past the budget the caller may have stopped waiting: roll back, so a reply of
+            // unavailable always means nothing was recorded.
+            if (Date.now() - started > WRITE_BUDGET_MS) throw new Error("member_unavailable");
+            return RulesTestResultSchema.parse({
+              ...common,
+              state: "graded",
+              correct: graded.correct,
+              total: test.questions.length,
+              passed: graded.passed,
+              review: test.questions.map((q, i) => ({
+                correct: answers[i] === q.answer,
+                answer: q.options[q.answer],
+                why: q.why,
+              })),
+              pass,
             });
-            await recordPass(tx, { communityId, memberId: member.id, testId: test.id });
-            memberId = member.id;
-          } else {
-            const [member] = await tx
-              .select({ id: members.id })
-              .from(members)
-              .where(
-                and(
-                  eq(members.communityId, communityId),
-                  eq(members.telegramUserId, telegramUserId),
-                ),
-              )
-              .limit(1);
-            memberId = member?.id;
-          }
-          const pass = memberId
-            ? await memberPass(tx, { communityId, memberId, testId: test.id })
-            : { passed: false, passed_at: null };
-          return RulesTestResultSchema.parse({
-            ...common,
-            state: "graded",
-            correct: graded.correct,
-            total: test.questions.length,
-            passed: graded.passed,
-            review: test.questions.map((q, i) => ({
-              correct: answers[i] === q.answer,
-              answer: q.options[q.answer],
-              why: q.why,
-            })),
-            pass,
           });
-        });
+        } finally {
+          writing -= 1;
+        }
       },
       {
         limits: rulesLimits,
