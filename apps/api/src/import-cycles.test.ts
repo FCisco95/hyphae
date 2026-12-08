@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 // The bot's import graph, read from the source. `bot/index.ts` builds the Bot and registers every
@@ -17,20 +18,36 @@ function sources(dir: string): string[] {
   });
 }
 
-// Static imports and re-exports that run at load time. `import type` and `export type` are
-// erased; a dynamic import() does not load at import time, so it cannot close a load cycle.
-export function runtimeImports(text: string): string[] {
+// Static imports and re-exports that run at load time, read with TypeScript's own parser. An
+// `import type`/`export type`, or one whose every named binding is `type`, is erased (no
+// verbatimModuleSyntax here); a dynamic import() does not load at import time, so it cannot close
+// a load cycle.
+function runtimeImports(text: string): string[] {
+  const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
   const found: string[] = [];
-  const statement = /^(?:import|export)\s+(type\s+)?(?:[^;]*?\sfrom\s+)?"([^"]+)";?/gms;
-  for (const m of text.matchAll(statement)) {
-    if (m[1]) continue;
-    const spec = m[2] as string;
-    if (spec.startsWith(".")) found.push(spec);
+  const onlyTypes = (elements: ts.NodeArray<ts.ImportSpecifier | ts.ExportSpecifier>) =>
+    elements.length > 0 && elements.every((e) => e.isTypeOnly);
+  for (const node of file.statements) {
+    let spec: ts.Expression | undefined;
+    if (ts.isImportDeclaration(node)) {
+      const clause = node.importClause;
+      if (clause?.isTypeOnly) continue;
+      const named = clause?.namedBindings;
+      if (clause && !clause.name && named && ts.isNamedImports(named) && onlyTypes(named.elements))
+        continue;
+      spec = node.moduleSpecifier;
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      if (node.isTypeOnly) continue;
+      const named = node.exportClause;
+      if (named && ts.isNamedExports(named) && onlyTypes(named.elements)) continue;
+      spec = node.moduleSpecifier;
+    }
+    if (spec && ts.isStringLiteral(spec) && spec.text.startsWith(".")) found.push(spec.text);
   }
   return found;
 }
 
-export function importGraph(files: string[], root: string): Map<string, string[]> {
+function importGraph(files: string[], root: string): Map<string, string[]> {
   const known = new Set(files.map((f) => relative(root, f).split(sep).join("/")));
   const graph = new Map<string, string[]>();
   for (const file of files) {
@@ -48,7 +65,7 @@ export function importGraph(files: string[], root: string): Map<string, string[]
 }
 
 // One shortest path from `start` back to itself, or null.
-export function cycleThrough(graph: Map<string, string[]>, start: string): string[] | null {
+function cycleThrough(graph: Map<string, string[]>, start: string): string[] | null {
   const parent = new Map<string, string>();
   const queue = [...(graph.get(start) ?? [])];
   for (const next of queue) parent.set(next, start);
@@ -88,6 +105,21 @@ describe("the bot's import graph", () => {
     expect(graph.get("jobs/reward-send.ts")).not.toContain("bot/index.ts");
   });
 
+  it("still checks the scorer configuration when the API boots", () => {
+    const reach = (start: string) => {
+      const seen = new Set([start]);
+      const queue = [start];
+      for (const node of queue)
+        for (const next of graph.get(node) ?? [])
+          if (!seen.has(next) && seen.add(next)) queue.push(next);
+      return seen;
+    };
+    expect(reach("server.ts").has("jobs/reward-jobs.ts")).toBe(false);
+    expect(reach("worker.ts").has("jobs/reward-jobs.ts")).toBe(true);
+    expect(graph.get("server.ts")).toContain("scoring/boot-check.ts");
+    expect(readFileSync(join(SRC, "server.ts"), "utf8")).toMatch(/^assertScoringConfig\(env\);$/m);
+  });
+
   it("reads the edges a cycle is made of, and ignores type-only and dynamic imports", () => {
     const text = [
       'import { a } from "./a.js";',
@@ -98,8 +130,22 @@ describe("the bot's import graph", () => {
       'import "./side.js";',
       'const g = await import("./g.js");',
       'import { z } from "zod";',
+      'export { bot } from /* singleton */ "./h.js";',
+      'import { type I, type J } from "./i.js";',
+      'import k, { type K } from "./k.js";',
+      'export { type L } from "./l.js";',
+      'export * from "./m.js";',
+      '// import { n } from "./n.js";',
     ].join("\n");
-    expect(runtimeImports(text)).toEqual(["./a.js", "../b.js", "./e.js", "./side.js"]);
+    expect(runtimeImports(text)).toEqual([
+      "./a.js",
+      "../b.js",
+      "./e.js",
+      "./side.js",
+      "./h.js",
+      "./k.js",
+      "./m.js",
+    ]);
     const cyclic = new Map([
       ["a", ["b"]],
       ["b", ["c"]],

@@ -30,8 +30,11 @@ import { memberRoutes } from "./member-auth/routes.js";
 import { telegramMembership } from "./member-auth/telegram.js";
 import { startRaidNotifier } from "./raid-alerts/runner.js";
 import { stopApiOnSignals } from "./raid-alerts/shutdown.js";
+import { assertScoringConfig } from "./scoring/boot-check.js";
 
 assertProofConfig();
+// As the worker does at load: a bad scorer configuration stops the API too.
+assertScoringConfig(env);
 
 // Scoring/settlement jobs still run in the frozen worker; private raid alerts use the API outbox.
 await startQueue();
