@@ -130,3 +130,139 @@ test("start points git at the committed hooks", () => {
   assert.equal(git(a, "config", "--local", "core.hooksPath"), HOOKS_PATH);
   assert.deepEqual(sessionCheck(a, { mode: "start" }).actions, []);
 });
+
+// A parked ref Cisco keeps on purpose, recorded in the private allowlist with the exact commit.
+function writeAllowlist(repo, entries) {
+  const path = join(repo, "..", `allowlist-${entries.length}.md`);
+  writeFileSync(
+    path,
+    [
+      "# Parked refs",
+      "",
+      ...entries.map(([ref, sha, reason]) => `- \`${ref}\` at \`${sha}\`: ${reason}`),
+      "",
+    ].join("\n"),
+  );
+  return path;
+}
+
+function parkSide(a) {
+  git(a, "checkout", "--quiet", "-b", "side");
+  commit(a, "side.md");
+  git(a, "push", "--quiet", "origin", "side");
+  git(a, "checkout", "--quiet", "main");
+  return git(a, "rev-parse", "side");
+}
+
+test("a parked ref at its recorded commit passes, with its reason as a note", () => {
+  const { a } = setup();
+  const sha = parkSide(a);
+  const allowlist = writeAllowlist(a, [
+    ["refs/remotes/origin/side", sha, "parked for a product decision"],
+    ["refs/heads/side", sha, "kept on purpose"],
+  ]);
+
+  const result = sessionCheck(a, { allowlist });
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.ok, true);
+  const notes = result.notes.join("\n");
+  assert.match(
+    notes,
+    /origin\/side is parked at [0-9a-f]{7} \(1 commit\(s\) not in origin\/main\): parked for a product decision/,
+  );
+  assert.match(
+    notes,
+    /local branch side is parked at [0-9a-f]{7} \(1 commit\(s\) not in origin\/main\): kept on purpose/,
+  );
+});
+
+test("a parked ref fails once it moves, local or on origin", () => {
+  const { a } = setup();
+  const sha = parkSide(a);
+  const allowlist = writeAllowlist(a, [
+    ["refs/remotes/origin/side", sha, "parked"],
+    ["refs/heads/side", sha, "parked"],
+  ]);
+  assert.equal(sessionCheck(a, { allowlist }).ok, true);
+
+  git(a, "checkout", "--quiet", "side");
+  commit(a, "more.md");
+  git(a, "checkout", "--quiet", "main");
+  const local = sessionCheck(a, { allowlist });
+  assert.equal(local.ok, false);
+  assert.match(
+    local.problems.join("\n"),
+    /local branch side moved: allowlist records [0-9a-f]{7}, it is at [0-9a-f]{7}/,
+  );
+
+  git(a, "push", "--quiet", "origin", "side");
+  const remote = sessionCheck(a, { allowlist });
+  assert.match(
+    remote.problems.join("\n"),
+    /origin\/side moved: allowlist records [0-9a-f]{7}, it is at [0-9a-f]{7}/,
+  );
+});
+
+test("a parked ref fully in origin/main at its commit is a note, not a delete hint", () => {
+  const { a } = setup();
+  const sha = git(a, "rev-parse", "main");
+  git(a, "branch", "held", sha);
+  const allowlist = writeAllowlist(a, [["refs/heads/held", sha, "a held ref"]]);
+
+  const result = sessionCheck(a, { allowlist });
+  assert.equal(result.ok, true);
+  const notes = result.notes.join("\n");
+  assert.match(
+    notes,
+    /local branch held is parked at [0-9a-f]{7} \(fully in origin\/main\): a held ref/,
+  );
+  assert.doesNotMatch(notes, /held is fully in origin\/main; delete it/);
+});
+
+test("a new stray still fails next to a parked ref, and a gone entry is a note", () => {
+  const { a } = setup();
+  const sha = parkSide(a);
+  const allowlist = writeAllowlist(a, [
+    ["refs/remotes/origin/side", sha, "parked"],
+    ["refs/heads/side", sha, "parked"],
+    ["refs/heads/gone", sha, "deleted since"],
+  ]);
+  git(a, "checkout", "--quiet", "-b", "stray");
+  commit(a, "stray.md");
+  git(a, "checkout", "--quiet", "main");
+
+  const result = sessionCheck(a, { allowlist });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.problems, ["local branch stray has 1 commit(s) not in origin/main"]);
+  assert.match(
+    result.notes.join("\n"),
+    /allowlist entry refs\/heads\/gone: the ref no longer exists; remove the entry/,
+  );
+});
+
+test("a malformed allowlist line or a short commit fails instead of being skipped", () => {
+  const { a } = setup();
+  const sha = parkSide(a);
+  const allowlist = join(a, "..", "malformed.md");
+  writeFileSync(
+    allowlist,
+    [
+      `- \`refs/remotes/origin/side\` at \`${sha.slice(0, 7)}\`: short commit`,
+      "- `refs/heads/side` parked without a commit",
+      "",
+    ].join("\n"),
+  );
+  const result = sessionCheck(a, { allowlist });
+  assert.equal(result.ok, false);
+  const problems = result.problems.join("\n");
+  assert.match(problems, /allowlist line 1 is not "- `<ref>` at `<40-hex commit>`: <reason>"/);
+  assert.match(problems, /allowlist line 2 is not/);
+  assert.match(problems, /origin\/side has 1 commit\(s\) not in origin\/main/);
+});
+
+test("a missing allowlist file changes nothing", () => {
+  const { a } = setup();
+  parkSide(a);
+  const result = sessionCheck(a, { allowlist: join(a, "nope.md") });
+  assert.match(result.problems.join("\n"), /origin\/side has 1 commit\(s\) not in origin\/main/);
+});
