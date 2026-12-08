@@ -30,8 +30,6 @@ const MAX_ATTEMPT_BYTES = 2048;
 const BODY_DEADLINE_MS = 2000;
 // An attempt whose answers do not fit the current test: the caller's error, a 400.
 class InvalidAttempt extends Error {}
-// Too many attempts already waiting for the database in this process: a 429.
-class Busy extends Error {}
 // An attempt's write: at most this long from its start to its commit, else it rolls back; the
 // community lock is waited for at most WRITE_LOCK_MS and any statement runs at most
 // WRITE_STATEMENT_MS. At most WRITE_CONCURRENCY attempts hold a connection at once.
@@ -78,7 +76,8 @@ export function memberRoutes({
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 5, refillPerMinute: 20 }),
   };
-  let writing = 0;
+  // Attempts holding a permit (asMember): each may hold a database connection.
+  let attempts = 0;
   const rulesLimits = {
     ip: tokenBucket({ capacity: 30, refillPerMinute: 60 }),
     subject: tokenBucket({ capacity: 10, refillPerMinute: 30 }),
@@ -98,7 +97,9 @@ export function memberRoutes({
   // within 5 seconds, the community, the provider's current Telegram link and current group
   // membership. `work` builds the answer for a known community; null is a 404. It runs within the
   // same 5 seconds, unless `settle` is set: then it runs after them, to the end, so a write's
-  // outcome is known before the reply.
+  // outcome is known before the reply. With `permit`, the request takes one before its first
+  // database call (none left: 429) and gives it back only once every database call it started has
+  // settled, even after a 503, so stalled requests cannot pile up on the pool.
   async function asMember<T>(
     c: Context,
     work: (found: Found) => Promise<T>,
@@ -106,10 +107,12 @@ export function memberRoutes({
       limits,
       precheck,
       settle = false,
+      permit,
     }: {
       limits: { ip: (key: string) => boolean; subject: (key: string) => boolean };
       precheck?: () => Promise<Response | undefined>;
       settle?: boolean;
+      permit?: { take: () => boolean; give: () => void };
     },
   ): Promise<Response> {
     const mint = c.req.param("mint") ?? "";
@@ -145,6 +148,10 @@ export function memberRoutes({
     }
     if (!limits.subject(subject))
       return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
+    if (permit && !permit.take())
+      return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
+    // Every piece of work this request starts, so the permit is given back after the last one.
+    const started: Promise<unknown>[] = [];
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -154,62 +161,66 @@ export function memberRoutes({
       }, 5000);
     });
     try {
-      const result = await Promise.race([
-        timeout,
-        (async (): Promise<{ value: T } | { found: Found } | null> => {
-          const [community] = await db
-            .select({
-              id: communities.id,
-              mint: communities.mint,
-              name: communities.name,
-              chatId: communities.telegramChatId,
-            })
-            .from(communities)
-            .where(eq(communities.mint, mint))
-            .limit(1);
-          abort.signal.throwIfAborted();
-          if (!community) return null;
-          const common = {
-            community: { mint: community.mint, name: community.name },
-            as_of: now().toISOString(),
+      const checks = (async (): Promise<{ value: T } | { found: Found } | null> => {
+        const [community] = await db
+          .select({
+            id: communities.id,
+            mint: communities.mint,
+            name: communities.name,
+            chatId: communities.telegramChatId,
+          })
+          .from(communities)
+          .where(eq(communities.mint, mint))
+          .limit(1);
+        abort.signal.throwIfAborted();
+        if (!community) return null;
+        const common = {
+          community: { mint: community.mint, name: community.name },
+          as_of: now().toISOString(),
+        };
+        const found = async (caller: Caller) => {
+          const f: Found = {
+            community: { id: community.id, mint: community.mint, name: community.name },
+            common,
+            caller,
+            signal: abort.signal,
           };
-          const found = async (caller: Caller) => {
-            const f: Found = {
-              community: { id: community.id, mint: community.mint, name: community.name },
-              common,
-              caller,
-              signal: abort.signal,
-            };
-            return settle ? { found: f } : { value: await work(f) };
-          };
-          const user = await identity.currentUser(subject, abort.signal);
-          abort.signal.throwIfAborted();
-          const telegramId = telegramIdentity(user, subject);
-          if (telegramId === null) return found({ state: "telegram_required" });
-          const group = GroupMembership.parse(
-            await chatMember(community.chatId, telegramId, abort.signal),
-          );
-          abort.signal.throwIfAborted();
-          const status =
-            group.is_member === undefined
-              ? { status: group.status }
-              : { status: group.status, is_member: group.is_member };
-          if (!isMemberStatus(status)) return found({ state: "join_required" });
-          return found({ state: "group_member", telegramId });
-        })(),
-      ]);
+          return settle ? { found: f } : { value: await work(f) };
+        };
+        const user = await identity.currentUser(subject, abort.signal);
+        abort.signal.throwIfAborted();
+        const telegramId = telegramIdentity(user, subject);
+        if (telegramId === null) return found({ state: "telegram_required" });
+        const group = GroupMembership.parse(
+          await chatMember(community.chatId, telegramId, abort.signal),
+        );
+        abort.signal.throwIfAborted();
+        const status =
+          group.is_member === undefined
+            ? { status: group.status }
+            : { status: group.status, is_member: group.is_member };
+        if (!isMemberStatus(status)) return found({ state: "join_required" });
+        return found({ state: "group_member", telegramId });
+      })();
+      started.push(checks);
+      const result = await Promise.race([timeout, checks]);
       if (!result) return c.json({ error: "not_found" }, 404);
       if ("value" in result) return c.json(result.value);
       clearTimeout(timer);
-      return c.json(await work({ ...result.found, signal: new AbortController().signal }));
+      const settled = work({ ...result.found, signal: new AbortController().signal });
+      started.push(settled);
+      return c.json(await settled);
     } catch (error) {
       if (error instanceof InvalidAttempt) return c.json({ error: "invalid_request" }, 400);
-      if (error instanceof Busy)
-        return c.json({ error: "unavailable" }, 429, { "Retry-After": "3" });
       return c.json({ error: "unavailable" }, 503);
     } finally {
       clearTimeout(timer);
       abort.abort();
+      if (permit) {
+        // At most 30 seconds, so work that never settles cannot keep a permit for good.
+        const cap = new Promise((resolve) => setTimeout(resolve, 30_000).unref?.());
+        void Promise.race([Promise.allSettled(started), cap]).then(permit.give);
+      }
     }
   }
 
@@ -315,80 +326,83 @@ export function memberRoutes({
         const communityId = found.community.id;
         const telegramUserId = caller.telegramId;
         const testId = attempt.test_id;
-        if (writing >= WRITE_CONCURRENCY) throw new Busy();
-        writing += 1;
-        const started = Date.now();
-        try {
-          return await db.transaction(async (tx) => {
-            await tx.execute(sql.raw(`set local lock_timeout = '${WRITE_LOCK_MS}ms'`));
-            await tx.execute(sql.raw(`set local statement_timeout = '${WRITE_STATEMENT_MS}ms'`));
-            // The community lock withCommunityLock takes, and epoch rollover with it.
-            const [locked] = await tx
-              .select({ id: communities.id })
-              .from(communities)
-              .where(eq(communities.id, communityId))
-              .for("no key update");
-            if (!locked) throw new Error("member_unavailable");
-            const test = await currentRulesTest(tx, communityId);
-            if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
-            // Only the test for the current rules: a pass of another test is not evidence.
-            if (testId !== test.id)
-              return RulesTestResultSchema.parse({ ...common, state: "stale" });
-            let graded: { correct: number; passed: boolean };
-            try {
-              graded = grade(test, answers);
-            } catch {
-              throw new InvalidAttempt();
-            }
-            let memberId: string | undefined;
-            if (graded.passed) {
-              const member = await ensureMember(tx, {
-                communityId,
-                telegramUserId,
-                telegramUsername: null,
-              });
-              await recordPass(tx, { communityId, memberId: member.id, testId: test.id });
-              memberId = member.id;
-            } else {
-              const [member] = await tx
-                .select({ id: members.id })
-                .from(members)
-                .where(
-                  and(
-                    eq(members.communityId, communityId),
-                    eq(members.telegramUserId, telegramUserId),
-                  ),
-                )
-                .limit(1);
-              memberId = member?.id;
-            }
-            const pass = memberId
-              ? await memberPass(tx, { communityId, memberId, testId: test.id })
-              : { passed: false, passed_at: null };
-            // Past the budget the caller may have stopped waiting: roll back, so a reply of
-            // unavailable always means nothing was recorded.
-            if (Date.now() - started > WRITE_BUDGET_MS) throw new Error("member_unavailable");
-            return RulesTestResultSchema.parse({
-              ...common,
-              state: "graded",
-              correct: graded.correct,
-              total: test.questions.length,
-              passed: graded.passed,
-              review: test.questions.map((q, i) => ({
-                correct: answers[i] === q.answer,
-                answer: q.options[q.answer],
-                why: q.why,
-              })),
-              pass,
+        const began = Date.now();
+        return await db.transaction(async (tx) => {
+          await tx.execute(sql.raw(`set local lock_timeout = '${WRITE_LOCK_MS}ms'`));
+          await tx.execute(sql.raw(`set local statement_timeout = '${WRITE_STATEMENT_MS}ms'`));
+          // The community lock withCommunityLock takes, and epoch rollover with it.
+          const [locked] = await tx
+            .select({ id: communities.id })
+            .from(communities)
+            .where(eq(communities.id, communityId))
+            .for("no key update");
+          if (!locked) throw new Error("member_unavailable");
+          const test = await currentRulesTest(tx, communityId);
+          if (!test) return RulesTestResultSchema.parse({ ...common, state: "no_test" });
+          // Only the test for the current rules: a pass of another test is not evidence.
+          if (testId !== test.id) return RulesTestResultSchema.parse({ ...common, state: "stale" });
+          let graded: { correct: number; passed: boolean };
+          try {
+            graded = grade(test, answers);
+          } catch {
+            throw new InvalidAttempt();
+          }
+          let memberId: string | undefined;
+          if (graded.passed) {
+            const member = await ensureMember(tx, {
+              communityId,
+              telegramUserId,
+              telegramUsername: null,
             });
+            await recordPass(tx, { communityId, memberId: member.id, testId: test.id });
+            memberId = member.id;
+          } else {
+            const [member] = await tx
+              .select({ id: members.id })
+              .from(members)
+              .where(
+                and(
+                  eq(members.communityId, communityId),
+                  eq(members.telegramUserId, telegramUserId),
+                ),
+              )
+              .limit(1);
+            memberId = member?.id;
+          }
+          const pass = memberId
+            ? await memberPass(tx, { communityId, memberId, testId: test.id })
+            : { passed: false, passed_at: null };
+          // Past the budget the caller may have stopped waiting: roll back, so a reply of
+          // unavailable always means nothing was recorded.
+          if (Date.now() - began > WRITE_BUDGET_MS) throw new Error("member_unavailable");
+          return RulesTestResultSchema.parse({
+            ...common,
+            state: "graded",
+            correct: graded.correct,
+            total: test.questions.length,
+            passed: graded.passed,
+            review: test.questions.map((q, i) => ({
+              correct: answers[i] === q.answer,
+              answer: q.options[q.answer],
+              why: q.why,
+            })),
+            pass,
           });
-        } finally {
-          writing -= 1;
-        }
+        });
       },
       {
         limits: rulesLimits,
         settle: true,
+        permit: {
+          take: () => {
+            if (attempts >= WRITE_CONCURRENCY) return false;
+            attempts += 1;
+            return true;
+          },
+          give: () => {
+            attempts -= 1;
+          },
+        },
         precheck: async () => {
           const refuse = () => c.json({ error: "invalid_request" }, 400);
           const type = c.req.header("content-type") ?? "";

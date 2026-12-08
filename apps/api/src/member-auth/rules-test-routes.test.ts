@@ -436,6 +436,34 @@ describe("the rules test on the web, review round 1", () => {
     }
   });
 
+  it("holds an attempt's permit past its 503 until the work it started has settled", async () => {
+    const pending: (() => void)[] = [];
+    let hang = true;
+    const routes = memberRoutes({
+      db: testDb.db,
+      identity: {
+        verify: async () => DID,
+        currentUser: async () => ({
+          id: DID,
+          linked_accounts: [{ type: "telegram", telegram_user_id: "707" }],
+        }),
+      },
+      // A Telegram read that ignores its abort: the request answers 503 at 5 s, the read goes on.
+      chatMember: () =>
+        hang
+          ? new Promise((resolve) => pending.push(() => resolve({ status: "member" })))
+          : Promise.resolve({ status: "member" }),
+      rulesTestWeb: true,
+    });
+    const stuck = [0, 1, 2, 3].map(() => post(routes, { test_id: TEST.id, answers: WRONG }));
+    for (const response of await Promise.all(stuck)) expect(response.status).toBe(503);
+    hang = false;
+    expect((await post(routes, { test_id: TEST.id, answers: WRONG })).status).toBe(429);
+    for (const resolve of pending) resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await post(routes, { test_id: TEST.id, answers: WRONG })).status).toBe(200);
+  }, 15_000);
+
   const streamed = (chunks: string[], stall = false) =>
     new ReadableStream<Uint8Array>({
       async start(controller) {
