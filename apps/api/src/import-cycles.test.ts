@@ -18,12 +18,13 @@ function sources(dir: string): string[] {
   });
 }
 
-// The imports that run when a module loads, read with TypeScript's own parser: static imports and
-// re-exports, and an import() outside any function (a top-level await of one can stall a cycle).
-// An `import type`/`export type`, or one whose every named binding is `type`, is erased (no
-// verbatimModuleSyntax here); an import() inside a function runs later, so it cannot close a load
-// cycle. A load-time import() whose target is not a plain literal (after parentheses) is recorded
-// as UNRESOLVED, and the graph test refuses it: the guard cannot see where it leads.
+// A module's runtime imports, read with TypeScript's own parser: static imports and re-exports, and
+// every import() anywhere in the module, inside a function or not (an import() in a function
+// called at load, awaited, can stall a cycle as surely as a top-level one; the API has no lazy
+// import() today, so counting them all costs nothing). An `import type`/`export type`, or one
+// whose every named binding is `type`, is erased (no verbatimModuleSyntax here). An import() whose
+// target is not a plain literal (after parentheses) is recorded as UNRESOLVED, and the graph test
+// refuses it: the guard cannot see where it leads.
 const UNRESOLVED = "<unresolved import()>";
 
 function runtimeImports(text: string): string[] {
@@ -49,7 +50,6 @@ function runtimeImports(text: string): string[] {
     if (spec && ts.isStringLiteral(spec) && spec.text.startsWith(".")) found.push(spec.text);
   }
   const atLoad = (node: ts.Node): void => {
-    if (ts.isFunctionLike(node)) return;
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       let target: ts.Expression | undefined = node.arguments[0];
       while (target && ts.isParenthesizedExpression(target)) target = target.expression;
@@ -143,7 +143,7 @@ describe("the bot's import graph", () => {
     expect(readFileSync(join(SRC, "server.ts"), "utf8")).toMatch(/^assertScoringConfig\(env\);$/m);
   });
 
-  it("reads the edges a cycle is made of, and ignores type-only and dynamic imports", () => {
+  it("reads the edges a cycle is made of: every import() counts, type-only imports do not", () => {
     const text = [
       'import { a } from "./a.js";',
       'import {\n  b,\n  type C,\n} from "../b.js";',
@@ -154,6 +154,7 @@ describe("the bot's import graph", () => {
       'const g = await import("./g.js");',
       'export async function later() { return import("./later.js"); }',
       'const lazy = () => import("./lazy.js");',
+      'await (async () => import(("./iife.js")))();',
       "const t = await import(`./t.js`);",
       'const p = await import(("./p.js"));',
       "const v = await import(name);",
@@ -175,6 +176,9 @@ describe("the bot's import graph", () => {
       "./k.js",
       "./m.js",
       "./g.js",
+      "./later.js",
+      "./lazy.js",
+      "./iife.js",
       "./t.js",
       "./p.js",
       UNRESOLVED,
