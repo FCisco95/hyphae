@@ -18,6 +18,7 @@ import { readRoutes } from "./http/routes.js";
 import { organicKey } from "./integrations/hmac.js";
 import { postRaid } from "./integrations/raids.js";
 import { integrationRoutes } from "./integrations/routes.js";
+import { memberRulesTest } from "./integrations/rules-test.js";
 import { telegramRaidDeps } from "./integrations/telegram.js";
 import { startQueue } from "./jobs/queue.js";
 import { telegramLinkedNotifier } from "./link/notify.js";
@@ -98,13 +99,14 @@ app.route(
       : {}),
   }),
 );
-// Before /v1, so the public read middleware never handles a signed write.
+// Before /v1, so the public read middleware never handles a signed call.
 const raidDeps = telegramRaidDeps(db, new Api(env.TELEGRAM_BOT_TOKEN), env.PUBLIC_WEB_URL);
 app.route(
   "/v1/integrations",
   integrationRoutes({
     key: organicKey(env.ORGANIC_HMAC_KEY_ID, env.ORGANIC_HMAC_KEY),
     postRaid: (mint, keyId, request) => postRaid(raidDeps, mint, keyId, request),
+    memberRulesTest: (mint, wallet) => memberRulesTest(db, mint, wallet),
   }),
 );
 app.route(

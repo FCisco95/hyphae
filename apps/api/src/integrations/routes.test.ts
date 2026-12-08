@@ -65,6 +65,7 @@ function app(key: typeof KEY | null = KEY, nowMs = NOW.getTime()) {
     integrationRoutes({
       key,
       postRaid: (mint, keyId, request) => postRaid(deps, mint, keyId, request),
+      memberRulesTest: async () => null,
       now: () => nowMs,
     }),
   );

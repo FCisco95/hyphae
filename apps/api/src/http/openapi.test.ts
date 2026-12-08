@@ -147,6 +147,24 @@ describe("the OpenAPI document", () => {
     ]);
   });
 
+  it("documents the signed rules-test read, its selectors and its answers", () => {
+    const get = (
+      doc.paths as Record<
+        string,
+        { get?: Operation & { security?: unknown; description?: string } }
+      >
+    )["/v1/integrations/communities/{mint}/members/{wallet}/rules-test"]?.get;
+    expect(get?.security).toEqual([{ organicHmac: [] }]);
+    expect(get?.description).toContain("Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>");
+    expect(get?.parameters?.map((p) => p.in)).toEqual(["path", "path"]);
+    expect(Object.keys(get?.responses ?? {}).sort()).toEqual(
+      ["200", "400", "401", "404", "429", "503"].sort(),
+    );
+    const text = JSON.stringify(doc.components.schemas.OrganicRulesTest);
+    for (const field of ["rules_test", "passed_at", "not_linked"]) expect(text).toContain(field);
+    for (const field of ["member_id", "telegram", "handle"]) expect(text).not.toContain(field);
+  });
+
   it("is served as JSON under /v1", async () => {
     const r = await app.request("/openapi.json");
     expect(r.status).toBe(200);

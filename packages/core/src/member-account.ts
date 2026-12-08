@@ -14,9 +14,10 @@ const wallet = z
   })
   .refine((value) => (value.address === null) === (value.status === "none"));
 
-// The signed-in member's own pass of the rules test that the community's current rules require;
-// null when those rules have no test. Added inside v1, so an older api omits it.
-const rulesTest = z
+// A member's pass of the rules test that the community's current rules require. On the member
+// read it is the signed-in member's own, null when those rules have no test, and an older api
+// omits it.
+export const RulesTestStatusSchema = z
   .strictObject({ passed: z.boolean(), passed_at: z.iso.datetime().nullable() })
   .refine((value) => value.passed === (value.passed_at !== null));
 
@@ -28,7 +29,7 @@ export const MemberAccountSchema = z.discriminatedUnion("state", [
     ...common,
     state: z.literal("member"),
     wallet,
-    rules_test: rulesTest.nullable().optional(),
+    rules_test: RulesTestStatusSchema.nullable().optional(),
   }),
 ]);
 

@@ -1,21 +1,51 @@
-import { Hono } from "hono";
+import { isAddress } from "@solana/kit";
+import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { tokenBucket } from "../member-auth/limits.js";
 import { type OrganicKey, verifyOrganic } from "./hmac.js";
 import { type PostRaidResult, type RaidRequest, RaidRequestSchema } from "./raids.js";
+import type { OrganicRulesTest } from "./rules-test.js";
 
 const MINT = /^[A-Za-z0-9]{1,64}$/;
 const MAX_BODY_BYTES = 16 * 1024;
 const headers = { "Cache-Control": "no-store" };
 
-// Server-to-server writes from Organic, mounted at /v1/integrations. Every request is signed
-// (hmac.ts); without a configured key the route refuses everything.
+// Server-to-server calls from Organic, mounted at /v1/integrations. Every request is signed
+// (hmac.ts); without a configured key every route refuses everything.
 export function integrationRoutes(deps: {
   key: OrganicKey | null;
   postRaid(mint: string, keyId: string, request: RaidRequest): Promise<PostRaidResult>;
+  memberRulesTest(mint: string, wallet: string): Promise<OrganicRulesTest | null>;
   now?: () => number;
 }) {
   const now = deps.now ?? Date.now;
   const app = new Hono();
+  // Per key, so a leaked key cannot sweep the public leaderboard's wallets quickly.
+  const rulesTestAllowed = tokenBucket({ capacity: 120, refillPerMinute: 300, now });
+  // The signature is checked before any parameter, so an unsigned caller learns nothing.
+  const signed = (c: Context, body: Uint8Array) => {
+    if (!deps.key) return { refusal: c.json({ error: "not_configured" }, 503, headers) } as const;
+    const url = new URL(c.req.url);
+    const verdict = verifyOrganic(
+      deps.key,
+      {
+        authorization: c.req.header("authorization"),
+        method: c.req.method,
+        path: url.pathname,
+        body,
+      },
+      now(),
+    );
+    if (!verdict.ok)
+      return {
+        refusal: c.json(
+          { error: verdict.reason === "stale" ? "stale_request" : "unauthorized" },
+          401,
+          headers,
+        ),
+      } as const;
+    return { keyId: verdict.keyId, url } as const;
+  };
   app.post(
     "/communities/:mint/raids",
     bodyLimit({
@@ -23,27 +53,11 @@ export function integrationRoutes(deps: {
       onError: (c) => c.json({ error: "bad_request" }, 413, headers),
     }),
     async (c) => {
-      if (!deps.key) return c.json({ error: "not_configured" }, 503, headers);
-      const url = new URL(c.req.url);
       const body = new Uint8Array(await c.req.arrayBuffer());
-      const verdict = verifyOrganic(
-        deps.key,
-        {
-          authorization: c.req.header("authorization"),
-          method: c.req.method,
-          path: url.pathname,
-          body,
-        },
-        now(),
-      );
-      if (!verdict.ok)
-        return c.json(
-          { error: verdict.reason === "stale" ? "stale_request" : "unauthorized" },
-          401,
-          headers,
-        );
+      const verdict = signed(c, body);
+      if ("refusal" in verdict) return verdict.refusal;
       const mint = c.req.param("mint");
-      if (url.search !== "" || !MINT.test(mint))
+      if (verdict.url.search !== "" || !MINT.test(mint))
         return c.json({ error: "bad_request" }, 400, headers);
       let json: unknown;
       try {
@@ -58,6 +72,22 @@ export function integrationRoutes(deps: {
       return c.json({ error: result.error }, result.status, headers);
     },
   );
+  // Whether the member with this signed wallet passed the rules test. Organic asks only for its
+  // own signed-in member's linked wallet; nothing here lists members.
+  // A GET is signed over the empty body, and a body sent anyway is never read.
+  app.get("/communities/:mint/members/:wallet/rules-test", async (c) => {
+    const verdict = signed(c, new Uint8Array());
+    if ("refusal" in verdict) return verdict.refusal;
+    const mint = c.req.param("mint");
+    const wallet = c.req.param("wallet");
+    if (verdict.url.search !== "" || !MINT.test(mint) || !isAddress(wallet))
+      return c.json({ error: "bad_request" }, 400, headers);
+    if (!rulesTestAllowed(verdict.keyId))
+      return c.json({ error: "unavailable" }, 429, { ...headers, "Retry-After": "3" });
+    const result = await deps.memberRulesTest(mint, wallet);
+    if (!result) return c.json({ error: "not_found" }, 404, headers);
+    return c.json(result, 200, headers);
+  });
   app.notFound((c) => c.json({ error: "not_found" }, 404, headers));
   app.onError((err, c) => {
     // The path and the error's class only: no request body, key or driver detail.

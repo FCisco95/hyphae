@@ -1,6 +1,7 @@
 import { MemberAccountSchema, PublicRaidSchema, PublicRaidsSchema, ReadApiV1 } from "@hyphae/core";
 import { z } from "zod";
 import { RaidRequestSchema } from "../integrations/raids.js";
+import { OrganicRulesTestSchema } from "../integrations/rules-test.js";
 import { AllTimeLeaderboardSchema, EpochSchema } from "./schemas.js";
 
 // The v1 contract as OpenAPI 3.1. Every schema is generated from the zod schemas the api's own
@@ -23,6 +24,7 @@ const schemas = {
   MemberAccount: MemberAccountSchema,
   OrganicRaidRequest: RaidRequestSchema,
   OrganicRaid: z.strictObject({ raid: PublicRaidSchema }),
+  OrganicRulesTest: OrganicRulesTestSchema,
   IntegrationError: z.strictObject({
     error: z.enum([
       "bad_request",
@@ -134,7 +136,7 @@ export function openApiDocument() {
         "Inside v1 fields are only added. Parse loosely: an older api may lack a newer field.",
         "",
         "`/member/v1` answers a signed-in member about their own record only, with their app token.",
-        "`/v1/integrations` takes signed server-to-server writes from Organic.",
+        "`/v1/integrations` takes signed server-to-server calls from Organic.",
       ].join("\n"),
     },
     paths: {
@@ -283,6 +285,46 @@ export function openApiDocument() {
             "503": {
               description:
                 "No key configured (`not_configured`), Telegram unavailable, or the database: `unavailable`.",
+              content: json("IntegrationError"),
+            },
+          },
+        },
+      },
+      "/v1/integrations/communities/{mint}/members/{wallet}/rules-test": {
+        get: {
+          summary: "Whether a member passed the rules test (server to server, for Organic)",
+          description: [
+            "For the member of this community whose current wallet link is signed and is `wallet`: `state: member` with `rules_test`, their pass of the rules test that the community's current rules require (`passed_at` in UTC), or null when those rules have no test. `state: not_linked` when no member of this community has a signed link to this wallet now; a pasted link counts as none. A pass is not a payout verdict: the payout gate also needs it before the epoch's close.",
+            "The caller must already hold the shared key and know the mint and the wallet: there is no list and no other selector. Organic asks only for its own signed-in member's linked wallet. The answer names no member, handle or Telegram account and is never cached.",
+            "Signed like the raid route: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>`, over `GET\\n<path>\\n<ts>\\n<SHA-256 of the empty body>`, the path without a query string. `ts` must be within 60 seconds of Hyphae's clock.",
+          ].join("\n\n"),
+          security: [{ organicHmac: [] }],
+          parameters: [
+            mint,
+            path("wallet", "A Solana address: base58 for exactly 32 bytes.", base58),
+          ],
+          responses: {
+            "200": { description: "OK", content: json("OrganicRulesTest") },
+            "400": {
+              description: "A malformed mint or wallet, or any query string: `bad_request`.",
+              content: json("IntegrationError"),
+            },
+            "401": {
+              description:
+                "A missing or wrong signature, or a stale ts: `unauthorized`, `stale_request`.",
+              content: json("IntegrationError"),
+            },
+            "404": {
+              description: "No community with this mint: `not_found`.",
+              content: json("IntegrationError"),
+            },
+            "429": {
+              description:
+                "More than 120 reads in a burst, or 300 a minute, under one key: `unavailable`, with Retry-After.",
+              content: json("IntegrationError"),
+            },
+            "503": {
+              description: "No key configured (`not_configured`), or the database: `unavailable`.",
               content: json("IntegrationError"),
             },
           },
