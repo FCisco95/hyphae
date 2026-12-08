@@ -216,11 +216,11 @@ export function memberRoutes({
     } finally {
       clearTimeout(timer);
       abort.abort();
-      if (permit) {
-        // At most 30 seconds, so work that never settles cannot keep a permit for good.
-        const cap = new Promise((resolve) => setTimeout(resolve, 30_000).unref?.());
-        void Promise.race([Promise.allSettled(started), cap]).then(permit.give);
-      }
+      // Only once the work has really ended: a query still pending keeps its permit. A wedged
+      // database therefore leaves the rules test answering 429 (fail closed) until its queries end;
+      // /me has no permit and is not affected. The attempt's own transaction bounds its lock wait
+      // and statements (WRITE_LOCK_MS, WRITE_STATEMENT_MS).
+      if (permit) void Promise.allSettled(started).then(permit.give);
     }
   }
 
