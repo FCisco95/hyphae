@@ -67,8 +67,28 @@ export async function submitRulesTestAttempt(
 ): Promise<RulesTestViewState> {
   const result = await postAttempt(mint, attempt, test, signal);
   if (result.kind !== "unavailable" || signal.aborted) return result;
-  const back = await readRulesTestState(mint, signal);
-  return back.kind === "ready" && back.pass.passed ? back : result;
+  // Read the record back; if that read is refused too (busy, limited), once more 3 seconds later.
+  for (let tries = 0; tries < 2 && !signal.aborted; tries += 1) {
+    if (tries > 0 && !(await pause(3_000, signal))) break;
+    const back = await readRulesTestState(mint, signal);
+    if (back.kind === "ready") return back.pass.passed ? back : result;
+    if (back.kind !== "unavailable") break;
+  }
+  return result;
+}
+
+// Resolves true after `ms`, or false as soon as the page gives up.
+function pause(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (value: boolean) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      resolve(value);
+    };
+    const stop = () => done(false);
+    const timer = setTimeout(() => done(true), ms);
+    signal.addEventListener("abort", stop, { once: true });
+  });
 }
 
 function postAttempt(

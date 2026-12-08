@@ -33,8 +33,8 @@ describe("the rules test page's calls", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(seen.signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1_000);
-    // Aborted, the page reads the record back (which hangs here too) before giving up.
-    await vi.advanceTimersByTimeAsync(6_500);
+    // Aborted, the page reads the record back twice, 3 s apart (each hangs here too), then gives up.
+    await vi.advanceTimersByTimeAsync(6_500 + 3_000 + 6_500);
     expect(await result).toEqual({ kind: "unavailable" });
     expect(seen.signal?.aborted).toBe(true);
   });
@@ -86,6 +86,22 @@ describe("an attempt whose outcome is not confirmed", () => {
       });
     },
   );
+
+  it("reads once more, 3 seconds later, when the first read-back is refused", async () => {
+    vi.useFakeTimers();
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+      calls.push(init.method ?? "GET");
+      if (init.method === "POST") return Response.json({ error: "unavailable" }, { status: 503 });
+      return calls.length === 2
+        ? Response.json({ error: "unavailable" }, { status: 429 })
+        : Response.json(ready(true));
+    });
+    const state = submitRulesTestAttempt("MintA", attempt, test, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await state).toMatchObject({ kind: "ready", pass: { passed: true } });
+    expect(calls).toEqual(["POST", "GET", "GET"]);
+  });
 
   it("stays unavailable when nothing was stored", async () => {
     vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) =>
