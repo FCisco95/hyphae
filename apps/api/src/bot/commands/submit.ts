@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import type { CommandContext, Context } from "grammy";
 import { db } from "../../db.js";
 import { boss, QUEUES } from "../../jobs/queue.js";
-import { sendEvaluation } from "../../jobs/reward-jobs.js";
+import { sendEvaluation } from "../../jobs/reward-send.js";
 import { ensureMember } from "../../member-journey/ensure-member.js";
 import {
   type AdmitInput,

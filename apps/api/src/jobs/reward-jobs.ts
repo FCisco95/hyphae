@@ -27,18 +27,24 @@ import { captureLimitations, fetchPost } from "../x/oembed.js";
 import { lockScoreMessages } from "./payout-hint.js";
 import { boss, QUEUES } from "./queue.js";
 import { type RewardOutcome, rewardMessage } from "./reward-message.js";
+import {
+  type RewardEvaluationJob,
+  type RewardRetrievalJob,
+  sendEvaluation,
+  sendRetrieval,
+} from "./reward-send.js";
 import { loadScoreTarget, scoreTarget, scoreText } from "./score-route.js";
 import { enqueueDueSettles } from "./settle-jobs.js";
 
-export interface RewardEvaluationJob {
-  communityId: string;
-  target: EvaluationTarget;
-}
-export interface RewardRetrievalJob {
-  communityId: string;
-  nominationId: string;
-  round: number;
-}
+// The senders live in reward-send.ts (no bot import); re-exported so every name stays here too.
+export {
+  RETRIEVAL_DELAY_SECONDS,
+  type RewardEvaluationJob,
+  type RewardRetrievalJob,
+  sendEvaluation,
+  sendRetrieval,
+} from "./reward-send.js";
+
 export interface RewardCloseJob {
   communityId: string;
   epochId: string;
@@ -61,18 +67,6 @@ const claude = claudeDepsFromEnv(env, CLAUDE_REGISTRY);
 
 // Longer than one provider call can take, so an older dispatch cannot be a live call.
 const RECONCILIATION_HORIZON_MS = REWARD_CALL_TIMEOUT_MS + 3.5 * 60_000;
-// O2: round 2 one minute after round 1, round 3 five minutes after round 2.
-export const RETRIEVAL_DELAY_SECONDS: Record<number, number> = { 2: 60, 3: 300 };
-
-// Duplicate jobs are harmless: the dispatch and retrieval rows, not the queue, make these
-// idempotent, so the queues keep pg-boss's standard policy.
-export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
-  boss.send(QUEUES.rewardEvaluation, job, startAfter ? { startAfter } : {});
-
-export const sendRetrieval = (job: RewardRetrievalJob) =>
-  boss.send(QUEUES.rewardRetrieval, job, {
-    startAfter: RETRIEVAL_DELAY_SECONDS[job.round] ?? 60,
-  });
 
 async function contributionOf(target: EvaluationTarget): Promise<string> {
   if ("contributionId" in target) return target.contributionId;

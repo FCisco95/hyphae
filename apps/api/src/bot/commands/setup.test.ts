@@ -33,7 +33,7 @@ vi.mock("../../jobs/queue.js", () => ({
   },
   QUEUES: { rewardEvaluation: "reward-evaluation" },
 }));
-vi.mock("../../jobs/reward-jobs.js", () => ({
+vi.mock("../../jobs/reward-send.js", () => ({
   sendEvaluation: vi.fn(() => {
     throw new Error("No scoring allowed in setup");
   }),

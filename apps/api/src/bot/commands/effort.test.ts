@@ -22,7 +22,7 @@ vi.mock("../../db.js", () => ({
   },
 }));
 vi.mock("../../jobs/queue.js", () => ({ boss: { send: vi.fn() }, QUEUES: { score: "score" } }));
-vi.mock("../../jobs/reward-jobs.js", () => ({
+vi.mock("../../jobs/reward-send.js", () => ({
   sendEvaluation: state.evaluation,
   sendRetrieval: state.retrieval,
 }));

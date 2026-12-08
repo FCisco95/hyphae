@@ -1,6 +1,6 @@
 import type { CommandContext, Context } from "grammy";
 import { db } from "../../db.js";
-import { sendEvaluation, sendRetrieval } from "../../jobs/reward-jobs.js";
+import { sendEvaluation, sendRetrieval } from "../../jobs/reward-send.js";
 import { artifactKeyFor, capturedEvidence } from "../../rewards/intake.js";
 import { type NominateResult, nominate } from "../../rewards/slots.js";
 import { admittedIntake, hasRewardLane, submitEffort } from "../../rewards/submission.js";
