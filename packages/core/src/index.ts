@@ -7,6 +7,7 @@ export * from "./custody.js";
 export * from "./distribution.js";
 export * from "./distribution-manifest.js";
 export * from "./member-account.js";
+export * from "./member-rules-test.js";
 export * from "./merkle.js";
 export * from "./program.js";
 export * from "./public-raids.js";

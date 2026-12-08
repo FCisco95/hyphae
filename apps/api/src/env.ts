@@ -33,6 +33,9 @@ const Env = z.object({
   // The operator page's browser publish and init-community (item 3 part B), inside the admin
   // surface. Off: those routes answer 404 disabled. The API holds no key either way.
   OPERATOR_PUBLISH_ENABLED: z.enum(["on", "off"]).default("off"),
+  // The rules test on the web (/member/v1/communities/:mint/rules-test), set with the web's flag of
+  // the same name. Off: those routes answer 404 not_enabled. It also needs the member login.
+  RULES_TEST_WEB_ENABLED: z.enum(["on", "off"]).default("off"),
   // A partial/invalid member-auth configuration disables this separate surface.
   PRIVY_APP_ID: z.string().optional(),
   PRIVY_APP_SECRET: z.string().optional(),

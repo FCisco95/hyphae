@@ -64,6 +64,7 @@ app.route(
     ...(memberIdentity ? { identity: memberIdentity } : {}),
     chatMember: telegramMembership(notifyApi),
     ...(env.READ_API_WEB_TOKEN ? { webToken: env.READ_API_WEB_TOKEN } : {}),
+    rulesTestWeb: env.RULES_TEST_WEB_ENABLED === "on",
   }),
 );
 // The operator page's chain reads. Never given PAYOUT_PUBLISHER_KEYPAIR: the API holds no key.
