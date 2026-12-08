@@ -39,17 +39,19 @@ async function callMemberApi({
   post,
   parse,
   maxBytes,
+  timeoutMs = 5500,
 }: Credentials & {
   path: string;
   post?: unknown;
   parse: Parse;
   maxBytes: number;
+  timeoutMs?: number;
 }): Promise<Outcome> {
   const abort = new AbortController();
   const cancel = () => abort.abort();
   signal?.addEventListener("abort", cancel, { once: true });
   if (signal?.aborted) abort.abort();
-  const timer = setTimeout(cancel, 5500);
+  const timer = setTimeout(cancel, timeoutMs);
   try {
     const url = new URL(apiUrl);
     if (
@@ -156,5 +158,8 @@ export function submitMemberRulesTest(
     post: attempt,
     parse: rulesResultOf,
     maxBytes: 32768,
+    // Longer than the api's worst case for an attempt (2 s body, 5 s sign-in, 2.5 s write): it
+    // answers only once the write has committed or rolled back, so the page shows what happened.
+    timeoutMs: 12_000,
   });
 }

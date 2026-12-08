@@ -183,6 +183,29 @@ describe("rules test transport", () => {
     });
     expect(observed?.redirect).toBe("error");
   });
+  it("waits longer for a graded attempt than for a read, since the api settles the write first", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      vi.stubGlobal("fetch", async (_input: unknown, init: RequestInit) => {
+        signal = init.signal ?? undefined;
+        return new Promise<Response>((_, reject) =>
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
+        );
+      });
+      const result = submitMemberRulesTest({
+        ...options,
+        attempt: { test_id: "fixture-1", answers: [0] },
+      });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await result).status).toBe(503);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it.each([
     [400, "invalid_request"],
     [401, "unauthorized"],

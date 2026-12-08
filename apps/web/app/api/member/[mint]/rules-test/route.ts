@@ -4,6 +4,8 @@ import { memberLoginConfig } from "../../../../../lib/member-login-config.js";
 import { rulesTestWebEnabled } from "../../../../../lib/rules-test-web.js";
 
 export const dynamic = "force-dynamic";
+// Above the 12 s an attempt may wait for the api (lib/member-api.ts).
+export const maxDuration = 20;
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const MAX_BODY_BYTES = 2048;
 const reply = (error: string, status: number, extra?: Record<string, string>) =>
