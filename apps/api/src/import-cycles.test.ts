@@ -51,7 +51,7 @@ function runtimeImports(text: string): string[] {
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
       node.arguments[0] &&
-      ts.isStringLiteral(node.arguments[0]) &&
+      ts.isStringLiteralLike(node.arguments[0]) &&
       node.arguments[0].text.startsWith(".")
     )
       found.push(node.arguments[0].text);
@@ -145,6 +145,7 @@ describe("the bot's import graph", () => {
       'const g = await import("./g.js");',
       'export async function later() { return import("./later.js"); }',
       'const lazy = () => import("./lazy.js");',
+      "const t = await import(`./t.js`);",
       'import { z } from "zod";',
       'export { bot } from /* singleton */ "./h.js";',
       'import { type I, type J } from "./i.js";',
@@ -162,6 +163,7 @@ describe("the bot's import graph", () => {
       "./k.js",
       "./m.js",
       "./g.js",
+      "./t.js",
     ]);
     const cyclic = new Map([
       ["a", ["b"]],
