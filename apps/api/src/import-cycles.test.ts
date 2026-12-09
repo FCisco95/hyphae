@@ -71,17 +71,20 @@ function runtimeImports(text: string): string[] {
     if (!target || !ts.isStringLiteralLike(target)) found.push(UNRESOLVED);
     else local(target.text);
   };
+  // A CommonJS loader, however it is written: require, (require), module.require.
+  const isRequire = (callee: ts.Expression): boolean => {
+    while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+    return (
+      (ts.isIdentifier(callee) && callee.text === "require") ||
+      (ts.isPropertyAccessExpression(callee) && callee.name.text === "require")
+    );
+  };
   // CommonJS loads count too: require() and `import x = require()` (a .cts module, or a JS one).
   // A require made by createRequire is refused, as the guard cannot follow what it is called as.
   const atLoad = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
       loads(node.arguments[0]);
-    else if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "require"
-    )
-      loads(node.arguments[0]);
+    else if (ts.isCallExpression(node) && isRequire(node.expression)) loads(node.arguments[0]);
     else if (
       ts.isImportEqualsDeclaration(node) &&
       !node.isTypeOnly &&
@@ -345,6 +348,8 @@ describe("the bot's import graph", () => {
       "const u = require(name);",
       'const y = require("zod");',
       'import { createRequire } from "node:module";',
+      'const pr = (require)("./pr.cjs");',
+      'const mr = module.require("./mr.cjs");',
     ].join("\n");
     expect(runtimeImports(text)).toEqual([
       "./a.js",
@@ -365,6 +370,8 @@ describe("the bot's import graph", () => {
       "./s.cjs",
       UNRESOLVED,
       UNRESOLVED,
+      "./pr.cjs",
+      "./mr.cjs",
     ]);
     const cyclic = new Map([
       ["a", ["b"]],
