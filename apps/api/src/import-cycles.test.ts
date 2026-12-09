@@ -42,8 +42,10 @@ function runtimeImports(text: string): string[] {
   const found: string[] = [];
   // A relative specifier is followed; a package import (#...), an absolute path or a file: URL is
   // local too but not followed, so it is refused; a bare package name is outside the API.
+  // Loading node:module is refused too: its createRequire makes a loader the guard cannot follow.
   const local = (text: string) => {
     if (text.startsWith(".")) found.push(text);
+    else if (text === "module" || text === "node:module") found.push(UNRESOLVED);
     else if (/^(#|\/|file:)/.test(text)) found.push(UNRESOLVED);
   };
   const onlyTypes = (elements: ts.NodeArray<ts.ImportSpecifier | ts.ExportSpecifier>) =>
@@ -80,7 +82,6 @@ function runtimeImports(text: string): string[] {
     );
   };
   // CommonJS loads count too: require() and `import x = require()` (a .cts module, or a JS one).
-  // A require made by createRequire is refused, as the guard cannot follow what it is called as.
   const atLoad = (node: ts.Node): void => {
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
       loads(node.arguments[0]);
@@ -91,7 +92,6 @@ function runtimeImports(text: string): string[] {
       ts.isExternalModuleReference(node.moduleReference)
     )
       loads(node.moduleReference.expression);
-    else if (ts.isIdentifier(node) && node.text === "createRequire") found.push(UNRESOLVED);
     ts.forEachChild(node, atLoad);
   };
   ts.forEachChild(file, atLoad);
@@ -284,6 +284,18 @@ describe("the bot's import graph", () => {
     expect(blindSpots(graph, ["bot/index.ts", "server.ts", "worker.ts"])).toEqual([]);
   });
 
+  it("refuses a module that loads node:module (createRequire), and nothing merely named so", () => {
+    for (const text of [
+      'import { createRequire as cr } from "node:module";',
+      'import * as m from "module";',
+      'const m = await import("node:module");',
+      'const m = require("module");',
+    ])
+      expect(runtimeImports(text)).toEqual([UNRESOLVED]);
+    expect(runtimeImports("module.exports = { createRequire: false };")).toEqual([]);
+    expect(runtimeImports('import type { createRequire } from "node:module";')).toEqual([]);
+  });
+
   it("refuses an unresolved import only in a module the protected entry points load", () => {
     const graph = new Map([
       ["bot/index.ts", ["bot/a.ts"]],
@@ -359,6 +371,7 @@ describe("the bot's import graph", () => {
       "./h.js",
       "./k.js",
       "./m.js",
+      UNRESOLVED,
       "./g.js",
       "./later.js",
       "./lazy.js",
@@ -368,7 +381,6 @@ describe("the bot's import graph", () => {
       UNRESOLVED,
       "./r.cjs",
       "./s.cjs",
-      UNRESOLVED,
       UNRESOLVED,
       "./pr.cjs",
       "./mr.cjs",
