@@ -101,12 +101,21 @@ function runtimeImports(text: string): string[] {
 const posix = (path: string) => path.split(sep).join("/");
 
 // Where a relative specifier leads on disk: the TypeScript source for a .js/.mjs/.cjs specifier,
-// and the JavaScript file itself if one exists (a bundler may pick either, so both are edges).
+// the file itself, and, as a bundler resolves an extensionless or directory load, the file with
+// each extension and the directory's index. Every file that exists is an edge (a bundler picks one
+// of them; the guard cannot know which).
+const EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
+
 function resolveLocal(from: string, spec: string): string[] {
   const base = resolve(dirname(from), spec);
-  const candidates = /\.[mc]?js$/.test(spec)
-    ? [base.replace(/\.(m|c)?js$/, (_, kind = "") => `.${kind}ts`), base]
-    : [base];
+  const candidates = [
+    ...(/\.[mc]?js$/.test(spec)
+      ? [base.replace(/\.(m|c)?js$/, (_, kind = "") => `.${kind}ts`)]
+      : []),
+    base,
+    ...EXTENSIONS.map((ext) => base + ext),
+    ...EXTENSIONS.map((ext) => join(base, `index${ext}`)),
+  ];
   return candidates.filter((path) => existsSync(path) && statSync(path).isFile());
 }
 
@@ -120,7 +129,7 @@ function importGraph(files: string[], root: string): Map<string, string[]> {
     const from = posix(relative(root, file));
     if (graph.has(from)) continue;
     const edges: string[] = [];
-    if (/\.[mc]?[jt]s$/.test(file))
+    if (/\.[mc]?[jt]sx?$/.test(file))
       for (const spec of runtimeImports(readFileSync(file, "utf8"))) {
         const targets = spec === UNRESOLVED ? [] : resolveLocal(file, spec);
         if (targets.length === 0) edges.push(UNRESOLVED);
@@ -282,6 +291,27 @@ describe("the bot's import graph", () => {
 
   it("can see where every load-time import of the bot, the API and the worker leads", () => {
     expect(blindSpots(graph, ["bot/index.ts", "server.ts", "worker.ts"])).toEqual([]);
+  });
+
+  it("resolves an extensionless or directory load as a bundler does", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      mkdirSync(join(dir, "bot", "dir"), { recursive: true });
+      writeFileSync(join(dir, "bot", "index.ts"), 'import "./bridge.cjs";');
+      writeFileSync(join(dir, "bot", "bridge.cts"), 'require("./config");\nrequire("./dir");');
+      writeFileSync(join(dir, "bot", "config.js"), "module.exports = {};");
+      writeFileSync(join(dir, "bot", "dir", "index.ts"), 'import "../index.js";');
+      const graph = importGraph(sources(dir), dir);
+      expect(graph.get("bot/bridge.cts")).toEqual(["bot/config.js", "bot/dir/index.ts"]);
+      expect(cycleThrough(graph, "bot/index.ts")).toEqual([
+        "bot/index.ts",
+        "bot/bridge.cts",
+        "bot/dir/index.ts",
+        "bot/index.ts",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("refuses a module that loads node:module (createRequire), and nothing merely named so", () => {
