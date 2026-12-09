@@ -6,6 +6,7 @@ import { build } from "tsup";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import tsupConfig from "../tsup.config.js";
+import type { ProviderKeys } from "./scoring/provider.js";
 
 // The import graph the API and the worker are really built from: tsup (esbuild) with the repo's own
 // tsup.config.ts, writing esbuild's metafile. Every edge in it is one the bundler resolved, with its
@@ -373,26 +374,45 @@ function boot(entry: string, env: Record<string, string>) {
   return { status: run.status, stderr: run.stderr, events };
 }
 
+// Every scoring provider the code knows, with one of its models and its key's variable. `satisfies`
+// makes typecheck fail when ProviderKeys gains a provider this matrix does not boot.
+const PROVIDERS = {
+  anthropic: { model: "anthropic:claude-haiku-5-5", key: "ANTHROPIC_API_KEY" },
+  deepseek: { model: "deepseek:deepseek-flash", key: "DEEPSEEK_API_KEY" },
+} satisfies Record<keyof Required<ProviderKeys>, { model: string; key: string }>;
+const PROVIDER_LIST = Object.entries(PROVIDERS);
+
 describe.each(["server.js", "worker.js"])("the boot of %s, run for real", (entry) => {
-  it("starts the queue when the scorer configuration is good (the probe sees it)", () => {
-    const run = boot(entry, {
-      SCORING_MODEL: "anthropic:claude-haiku-5-5",
-      ANTHROPIC_API_KEY: "placeholder",
-    });
-    expect(run.events).toEqual(["queue start"]);
-    expect(run.status).toBe(97);
-  }, 30_000);
+  it.each(PROVIDER_LIST)(
+    "starts the queue when the scorer configuration is good: %s (the probe sees it)",
+    (_, { model, key }) => {
+      const run = boot(entry, { SCORING_MODEL: model, [key]: "placeholder" });
+      expect(run.stderr).not.toContain("Error:");
+      expect(run.events).toEqual(["queue start"]);
+      expect(run.status).toBe(97);
+    },
+    30_000,
+  );
+
+  it.each(PROVIDER_LIST)(
+    "stops on a model of %s without its key before it listens or connects",
+    (_, { model, key }) => {
+      const others = Object.fromEntries(
+        PROVIDER_LIST.filter(([, p]) => p.key !== key).map(([, p]) => [p.key, "placeholder"]),
+      );
+      const run = boot(entry, { SCORING_MODEL: model, ...others });
+      expect(run.events).toEqual([]);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(`Error: scoring: ${key} is not set`);
+    },
+    30_000,
+  );
 
   it.each([
     [
       "an unknown scoring model",
       { SCORING_MODEL: "nobody:none" },
       "scoring: unknown model nobody:none",
-    ],
-    [
-      "a scoring model without its provider key",
-      { SCORING_MODEL: "anthropic:claude-haiku-5-5" },
-      "scoring: ANTHROPIC_API_KEY is not set",
     ],
     [
       "Jev on without its key",
