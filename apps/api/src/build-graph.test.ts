@@ -1,0 +1,242 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "tsup";
+import ts from "typescript";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import tsupConfig from "../tsup.config.js";
+
+// The import graph the API and the worker are really built from: tsup (esbuild) with the repo's own
+// tsup.config.ts, writing esbuild's metafile. Every edge in it is one the bundler resolved, with its
+// own resolver (extensions, package main/exports and conditions, symlinks, require(), import()), and
+// a type-only import is not in it. The bundle is the code Fly runs (`node dist/server.js`,
+// `node dist/worker.js`), so it is also what the boot test below starts.
+
+const API = join(dirname(fileURLToPath(import.meta.url)), "..");
+// Inside apps/api so the bundle finds its external packages in apps/api/node_modules, as on Fly.
+const CACHE = join(API, "node_modules", ".cache");
+
+type Metafile = {
+  inputs: Record<string, { imports: { path: string; kind: string; external?: boolean }[] }>;
+};
+
+// The modules the 2026-12-08 fix named: the bot, the two commands, the reward job runner they no
+// longer load, and the sender they load instead. None of them may sit on a cycle.
+const FIX = [
+  "src/bot/index.ts",
+  "src/bot/commands/effort.ts",
+  "src/bot/commands/submit.ts",
+  "src/jobs/reward-jobs.ts",
+  "src/jobs/reward-send.ts",
+];
+
+function graphOf(meta: Metafile): Map<string, string[]> {
+  const graph = new Map<string, string[]>();
+  for (const [file, input] of Object.entries(meta.inputs))
+    graph.set(
+      file,
+      input.imports.filter((i) => !i.external && i.path in meta.inputs).map((i) => i.path),
+    );
+  return graph;
+}
+
+// Strongly connected components with more than one module, or a module that loads itself (Tarjan).
+function cycles(graph: Map<string, string[]>): string[][] {
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const out: string[][] = [];
+  const visit = (v: string) => {
+    index.set(v, index.size);
+    low.set(v, index.get(v) as number);
+    stack.push(v);
+    onStack.add(v);
+    for (const w of graph.get(v) ?? []) {
+      if (!index.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v) as number, low.get(w) as number));
+      } else if (onStack.has(w)) low.set(v, Math.min(low.get(v) as number, index.get(w) as number));
+    }
+    if (low.get(v) === index.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do {
+        w = stack.pop() as string;
+        onStack.delete(w);
+        scc.push(w);
+      } while (w !== v);
+      if (scc.length > 1 || graph.get(v)?.includes(v)) out.push(scc.sort());
+    }
+  };
+  for (const v of graph.keys()) if (!index.has(v)) visit(v);
+  return out;
+}
+
+let outDir = "";
+let meta: Metafile;
+
+beforeAll(async () => {
+  mkdirSync(CACHE, { recursive: true });
+  outDir = mkdtempSync(join(CACHE, "hyphae-build-graph-"));
+  await build({
+    ...tsupConfig,
+    config: false,
+    outDir,
+    metafile: true,
+    sourcemap: false,
+    silent: true,
+  });
+  meta = JSON.parse(readFileSync(join(outDir, "metafile-esm.json"), "utf8"));
+}, 60_000);
+
+afterAll(() => {
+  if (outDir) rmSync(outDir, { recursive: true, force: true });
+});
+
+describe("the import graph of the real build", () => {
+  it("is the API's and the worker's whole bundle, the fix's modules included", () => {
+    const graph = graphOf(meta);
+    for (const file of ["src/server.ts", "src/worker.ts", ...FIX])
+      expect(graph.has(file)).toBe(true);
+    expect(graph.get("src/bot/index.ts")?.length).toBeGreaterThan(10);
+  });
+
+  it("has no import cycle through the bot, its commands or the reward jobs", () => {
+    const through = cycles(graphOf(meta)).filter((scc) => FIX.some((f) => scc.includes(f)));
+    expect(through).toEqual([]);
+  });
+
+  // The whole bundle's cycles, pinned: a new one anywhere fails. The one there is older than the fix
+  // and outside it (rewards/, a rule-7 path this change does not touch): copy.ts and decisions.ts
+  // load each other's functions, used only at call time.
+  it("has no other import cycle than the known one in rewards/", () => {
+    expect(cycles(graphOf(meta))).toEqual([["src/rewards/copy.ts", "src/rewards/decisions.ts"]]);
+  });
+
+  it("finds a cycle when one is there", () => {
+    const graph = new Map([
+      ["a", ["b"]],
+      ["b", ["c"]],
+      ["c", ["a"]],
+      ["d", ["d"]],
+      ["e", ["a"]],
+    ]);
+    expect(cycles(graph)).toEqual([["a", "b", "c"], ["d"]]);
+  });
+
+  // What the bundler cannot follow: a load whose specifier is computed at run time. esbuild leaves it
+  // in the bundle unresolved, so it is in no metafile edge. Refused in every module the build loads.
+  it("has no computed import() or require() in any module the build loads", () => {
+    const computed: string[] = [];
+    for (const file of Object.keys(meta.inputs)) {
+      if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+      const path = join(API, file);
+      const src = ts.createSourceFile(
+        path,
+        readFileSync(path, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          const loader =
+            callee.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(callee) && callee.text === "require");
+          const arg = node.arguments[0];
+          if (loader && !(arg && ts.isStringLiteralLike(arg)))
+            computed.push(
+              `${relative(API, path)}:${src.getLineAndCharacterOfPosition(node.pos).line + 1}`,
+            );
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(src);
+    }
+    expect(computed).toEqual([]);
+  });
+});
+
+// The boot order, from what really runs: the built server.js and worker.js in a child process with no secrets
+// (placeholder values only) and no network. A preload records every outbound connection (the queue
+// start is pg-boss connecting to DATABASE_URL) and every fetch, refuses it, and ends the process.
+const PRELOAD = `
+import net from "node:net";
+const seen = (what) => { process.stderr.write("BOOT-EVENT " + what + "\\n"); process.exit(97); };
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+  const o = typeof args[0] === "object" ? args[0] : { port: args[0], host: args[1] };
+  seen("connect " + (o.path ?? (o.host ?? "localhost") + ":" + o.port));
+  return connect.apply(this, args);
+};
+globalThis.fetch = async (url) => seen("fetch " + String(url));
+`;
+
+function boot(entry: string, env: Record<string, string>) {
+  const preload = join(outDir, "boot-preload.mjs");
+  writeFileSync(preload, PRELOAD);
+  const run = spawnSync(process.execPath, ["--import", preload, join(outDir, entry)], {
+    cwd: API,
+    encoding: "utf8",
+    timeout: 20_000,
+    env: {
+      PATH: process.env.PATH ?? "",
+      NODE_ENV: "production",
+      // Placeholders, not secrets; port 9 on loopback: nothing listens, and nothing is reached.
+      DATABASE_URL: "postgres://boot:boot@127.0.0.1:9/boot",
+      TELEGRAM_BOT_TOKEN: "000000000:boot-test-placeholder-token",
+      TELEGRAM_WEBHOOK_SECRET: "boot-test-placeholder-secret",
+      LINK_ORIGIN: "https://link.example",
+      ...env,
+    },
+  });
+  const events = run.stderr
+    .split("\n")
+    .filter((l) => l.startsWith("BOOT-EVENT "))
+    .map((l) => l.slice(11));
+  return { status: run.status, stderr: run.stderr, events };
+}
+
+describe.each(["server.js", "worker.js"])("the boot of %s, run for real", (entry) => {
+  it("starts the queue when the scorer configuration is good (the probe sees it)", () => {
+    const run = boot(entry, {
+      SCORING_MODEL: "anthropic:claude-haiku-5-5",
+      ANTHROPIC_API_KEY: "placeholder",
+    });
+    expect(run.events).toEqual(["connect 127.0.0.1:9"]);
+    expect(run.status).toBe(97);
+  }, 30_000);
+
+  it.each([
+    [
+      "an unknown scoring model",
+      { SCORING_MODEL: "nobody:none" },
+      "scoring: unknown model nobody:none",
+    ],
+    [
+      "a scoring model without its provider key",
+      { SCORING_MODEL: "anthropic:claude-haiku-5-5" },
+      "scoring: ANTHROPIC_API_KEY is not set",
+    ],
+    [
+      "Jev on without its key",
+      {
+        SCORING_MODEL: "anthropic:claude-haiku-5-5",
+        ANTHROPIC_API_KEY: "placeholder",
+        JEV_SCORING: "on",
+      },
+      "scoring: TYPESAFE_API_KEY is not set",
+    ],
+  ])(
+    "stops on %s before any connection, the queue's included",
+    (_, env, error) => {
+      const run = boot(entry, env);
+      expect(run.events).toEqual([]);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(`Error: ${error}`);
+    },
+    30_000,
+  );
+});
