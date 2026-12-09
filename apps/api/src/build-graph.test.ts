@@ -178,11 +178,13 @@ describe("the import graph of the real build", () => {
 });
 
 // The boot order, from what really runs: the built server.js and worker.js in a child process with no secrets
-// (placeholder values only) and no network. A preload records every outbound connection (the queue
-// start is pg-boss connecting to DATABASE_URL) and every fetch, refuses it, and ends the process.
+// (placeholder values only) and no network. A preload records the first of these and ends the
+// process there: the queue start itself (PgBoss.prototype.start, the instance the bundle loads from
+// node_modules), an outbound connection, a fetch.
 const PRELOAD = `
 import net from "node:net";
-const seen = (what) => { process.stderr.write("BOOT-EVENT " + what + "\\n"); process.exit(97); };
+import { PgBoss } from "pg-boss";
+PgBoss.prototype.start = async function () { seen("queue start"); };
 const connect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function (...args) {
   const o = typeof args[0] === "object" ? args[0] : { port: args[0], host: args[1] };
@@ -190,6 +192,10 @@ net.Socket.prototype.connect = function (...args) {
   return connect.apply(this, args);
 };
 globalThis.fetch = async (url) => seen("fetch " + String(url));
+function seen(what) {
+  process.stderr.write("BOOT-EVENT " + what + "\\n");
+  process.exit(97);
+}
 `;
 
 function boot(entry: string, env: Record<string, string>) {
@@ -223,7 +229,7 @@ describe.each(["server.js", "worker.js"])("the boot of %s, run for real", (entry
       SCORING_MODEL: "anthropic:claude-haiku-5-5",
       ANTHROPIC_API_KEY: "placeholder",
     });
-    expect(run.events).toEqual(["connect 127.0.0.1:9"]);
+    expect(run.events).toEqual(["queue start"]);
     expect(run.status).toBe(97);
   }, 30_000);
 
