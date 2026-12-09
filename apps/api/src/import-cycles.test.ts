@@ -156,6 +156,29 @@ function cycleThrough(graph: Map<string, string[]>, start: string): string[] | n
   return null;
 }
 
+// Whether a boot module checks the scorer configuration, unconditionally at its top level, before
+// the statement that first starts the queue: a bad configuration must stop the API before it
+// takes any job.
+function checksBeforeQueue(text: string): boolean {
+  const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
+  const calls = (node: ts.Node, name: string): boolean =>
+    (ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === name) ||
+    (ts.forEachChild(node, (child) => calls(child, name) || undefined) ?? false);
+  const checkAt = file.statements.findIndex(
+    (s) =>
+      ts.isExpressionStatement(s) &&
+      ts.isCallExpression(s.expression) &&
+      ts.isIdentifier(s.expression.expression) &&
+      s.expression.expression.text === "assertScoringConfig" &&
+      s.expression.arguments.length === 1 &&
+      s.expression.arguments[0]?.getText(file) === "env",
+  );
+  const queueAt = file.statements.findIndex((s) => calls(s, "startQueue"));
+  return checkAt >= 0 && queueAt > checkAt;
+}
+
 // Every module loaded, directly or not, from `starts` (themselves included).
 function reach(graph: Map<string, string[]>, starts: string[]): Set<string> {
   const seen = new Set(starts);
@@ -280,7 +303,17 @@ describe("the bot's import graph", () => {
     expect(reach(graph, ["server.ts"]).has("jobs/reward-jobs.ts")).toBe(false);
     expect(reach(graph, ["worker.ts"]).has("jobs/reward-jobs.ts")).toBe(true);
     expect(graph.get("server.ts")).toContain("scoring/boot-check.ts");
-    expect(readFileSync(join(SRC, "server.ts"), "utf8")).toMatch(/^assertScoringConfig\(env\);$/m);
+    expect(checksBeforeQueue(readFileSync(join(SRC, "server.ts"), "utf8"))).toBe(true);
+  });
+
+  it("knows a boot that starts the queue before checking the scorer", () => {
+    const check = "assertScoringConfig(env);";
+    const queue = "await startQueue();";
+    expect(checksBeforeQueue([check, queue].join("\n"))).toBe(true);
+    expect(checksBeforeQueue([queue, check].join("\n"))).toBe(false);
+    expect(checksBeforeQueue(queue)).toBe(false);
+    expect(checksBeforeQueue(`if (later) ${check}\n${queue}`)).toBe(false);
+    expect(checksBeforeQueue(`function boot() { ${check} }\n${queue}`)).toBe(false);
   });
 
   it("reads the edges a cycle is made of: every import() counts, type-only imports do not", () => {
