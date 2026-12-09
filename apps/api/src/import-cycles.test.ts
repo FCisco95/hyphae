@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +40,12 @@ const UNRESOLVED = "<unresolved import()>";
 function runtimeImports(text: string): string[] {
   const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
   const found: string[] = [];
+  // A relative specifier is followed; a package import (#...), an absolute path or a file: URL is
+  // local too but not followed, so it is refused; a bare package name is outside the API.
+  const local = (text: string) => {
+    if (text.startsWith(".")) found.push(text);
+    else if (/^(#|\/|file:)/.test(text)) found.push(UNRESOLVED);
+  };
   const onlyTypes = (elements: ts.NodeArray<ts.ImportSpecifier | ts.ExportSpecifier>) =>
     elements.length > 0 && elements.every((e) => e.isTypeOnly);
   for (const node of file.statements) {
@@ -48,13 +63,13 @@ function runtimeImports(text: string): string[] {
       if (named && ts.isNamedExports(named) && onlyTypes(named.elements)) continue;
       spec = node.moduleSpecifier;
     }
-    if (spec && ts.isStringLiteral(spec) && spec.text.startsWith(".")) found.push(spec.text);
+    if (spec && ts.isStringLiteral(spec)) local(spec.text);
   }
   const loads = (arg: ts.Expression | undefined) => {
     let target = arg;
     while (target && ts.isParenthesizedExpression(target)) target = target.expression;
     if (!target || !ts.isStringLiteralLike(target)) found.push(UNRESOLVED);
-    else if (target.text.startsWith(".")) found.push(target.text);
+    else local(target.text);
   };
   // CommonJS loads count too: require() and `import x = require()` (a .cts module, or a JS one).
   // A require made by createRequire is refused, as the guard cannot follow what it is called as.
@@ -80,26 +95,37 @@ function runtimeImports(text: string): string[] {
   return found;
 }
 
+const posix = (path: string) => path.split(sep).join("/");
+
+// Where a relative specifier leads on disk: the TypeScript source for a .js/.mjs/.cjs specifier,
+// and the JavaScript file itself if one exists (a bundler may pick either, so both are edges).
+function resolveLocal(from: string, spec: string): string[] {
+  const base = resolve(dirname(from), spec);
+  const candidates = /\.[mc]?js$/.test(spec)
+    ? [base.replace(/\.(m|c)?js$/, (_, kind = "") => `.${kind}ts`), base]
+    : [base];
+  return candidates.filter((path) => existsSync(path) && statSync(path).isFile());
+}
+
+// The graph of every module under `root` and of every file they load, wherever it is (a JS module,
+// or a source outside `root`, keyed by its path relative to `root`). A local edge that resolves to
+// no file is UNRESOLVED, which the graph test refuses, instead of being dropped.
 function importGraph(files: string[], root: string): Map<string, string[]> {
-  const known = new Set(files.map((f) => relative(root, f).split(sep).join("/")));
   const graph = new Map<string, string[]>();
-  for (const file of files) {
-    const from = relative(root, file).split(sep).join("/");
-    const edges = runtimeImports(readFileSync(file, "utf8"))
-      .map((spec) =>
-        spec === UNRESOLVED
-          ? UNRESOLVED
-          : relative(
-              root,
-              resolve(
-                dirname(file),
-                spec.replace(/\.(m|c)?js$/, (_, kind = "") => `.${kind}ts`),
-              ),
-            )
-              .split(sep)
-              .join("/"),
-      )
-      .filter((to) => to === UNRESOLVED || known.has(to));
+  const queue = [...files];
+  for (const file of queue) {
+    const from = posix(relative(root, file));
+    if (graph.has(from)) continue;
+    const edges: string[] = [];
+    if (/\.[mc]?[jt]s$/.test(file))
+      for (const spec of runtimeImports(readFileSync(file, "utf8"))) {
+        const targets = spec === UNRESOLVED ? [] : resolveLocal(file, spec);
+        if (targets.length === 0) edges.push(UNRESOLVED);
+        for (const target of targets) {
+          edges.push(posix(relative(root, target)));
+          queue.push(target);
+        }
+      }
     graph.set(from, edges);
   }
   return graph;
@@ -171,6 +197,39 @@ describe("the bot's import graph", () => {
         "bot/commands/effort.ts",
         "bot/bridge.cts",
         "bot/tail.cts",
+        "bot/index.ts",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("follows a local import to wherever it resolves, and refuses one it cannot resolve", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      const src = join(dir, "src");
+      mkdirSync(join(src, "bot", "commands"), { recursive: true });
+      mkdirSync(join(dir, "shared"));
+      writeFileSync(join(src, "bot", "index.ts"), 'import "./commands/effort.js";');
+      writeFileSync(
+        join(src, "bot", "commands", "effort.ts"),
+        'import "../bridge.mjs";\nimport "../../../shared/x.js";\nimport "./gone.js";\nimport "#bot";',
+      );
+      writeFileSync(join(src, "bot", "bridge.mjs"), 'import "./index.js";');
+      writeFileSync(join(dir, "shared", "x.ts"), 'export * from "../src/bot/index.js";');
+      const graph = importGraph(sources(src), src);
+      expect(graph.get("bot/commands/effort.ts")).toEqual([
+        "bot/bridge.mjs",
+        "../shared/x.ts",
+        UNRESOLVED,
+        UNRESOLVED,
+      ]);
+      expect(graph.get("bot/bridge.mjs")).toEqual(["bot/index.ts"]);
+      expect(graph.get("../shared/x.ts")).toEqual(["bot/index.ts"]);
+      expect(cycleThrough(graph, "bot/index.ts")).toEqual([
+        "bot/index.ts",
+        "bot/commands/effort.ts",
+        "bot/bridge.mjs",
         "bot/index.ts",
       ]);
     } finally {
