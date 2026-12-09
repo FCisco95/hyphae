@@ -115,6 +115,24 @@ describe("the import graph of the real build", () => {
     expect(cycles(graphOf(meta))).toEqual([["src/rewards/copy.ts", "src/rewards/decisions.ts"]]);
   });
 
+  // The fix itself: the commands load the sender, never the runner, whether or not the runner still
+  // loads the bot (it does today, which is what made the cycle).
+  it("keeps the effort and submit commands off the reward job runner", () => {
+    const graph = graphOf(meta);
+    for (const command of ["src/bot/commands/effort.ts", "src/bot/commands/submit.ts"]) {
+      expect(graph.get(command)).toContain("src/jobs/reward-send.ts");
+      expect(graph.get(command)).not.toContain("src/jobs/reward-jobs.ts");
+    }
+  });
+
+  // createRequire() makes a loader the bundler does not follow: its loads happen at run time only.
+  it("has no module that loads node:module (createRequire)", () => {
+    const loaders = Object.entries(meta.inputs)
+      .filter(([, i]) => i.imports.some((x) => x.external && /^(node:)?module$/.test(x.path)))
+      .map(([file]) => file);
+    expect(loaders).toEqual([]);
+  });
+
   it("finds a cycle when one is there", () => {
     const graph = new Map([
       ["a", ["b"]],
