@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "tsup";
 import ts from "typescript";
@@ -72,6 +72,96 @@ function cycles(graph: Map<string, string[]>): string[][] {
   };
   for (const v of graph.keys()) if (!index.has(v)) visit(v);
   return out;
+}
+
+// The lines of `text` with a load esbuild cannot follow. esbuild follows import() and require() called
+// directly (parentheses aside) with a literal specifier. Refused: either with a computed specifier,
+// any other use of the free require (aliased, `(0, require)`, passed on), and module.require.
+function computedLoads(file: string, text: string): number[] {
+  const src = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const out = new Set<number>();
+  const unwrap = (e: ts.Expression): ts.Expression =>
+    ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
+  const literal = (e: ts.Expression | undefined) => !!e && ts.isStringLiteralLike(unwrap(e));
+  const line = (n: ts.Node) => src.getLineAndCharacterOfPosition(n.getStart(src)).line + 1;
+  const declares = (statements: ts.NodeArray<ts.Statement>) =>
+    statements.some(
+      (st) =>
+        (ts.isVariableStatement(st) &&
+          st.declarationList.declarations.some(
+            (d) => ts.isIdentifier(d.name) && d.name.text === "require",
+          )) ||
+        ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) &&
+          st.name?.text === "require"),
+    );
+  // Whether `require` here is a local binding: a parameter or declaration of an enclosing scope.
+  const shadowed = (node: ts.Node): boolean => {
+    for (let p = node.parent; p; p = p.parent) {
+      if (
+        ts.isFunctionLike(p) &&
+        p.parameters.some((q) => ts.isIdentifier(q.name) && q.name.text === "require")
+      )
+        return true;
+      if ((ts.isBlock(p) || ts.isSourceFile(p) || ts.isModuleBlock(p)) && declares(p.statements))
+        return true;
+      if (
+        ts.isCatchClause(p) &&
+        p.variableDeclaration &&
+        ts.isIdentifier(p.variableDeclaration.name) &&
+        p.variableDeclaration.name.text === "require"
+      )
+        return true;
+    }
+    return false;
+  };
+  // A reference to the value `require`, not a property name, a declared name or a type.
+  const reference = (id: ts.Identifier) => {
+    const p = id.parent;
+    if (ts.isPropertyAccessExpression(p) && p.name === id) return false;
+    if (ts.isQualifiedName(p) && p.right === id) return false;
+    if (
+      (ts.isPropertyAssignment(p) ||
+        ts.isMethodDeclaration(p) ||
+        ts.isPropertyDeclaration(p) ||
+        ts.isPropertySignature(p) ||
+        ts.isVariableDeclaration(p) ||
+        ts.isParameter(p) ||
+        ts.isFunctionDeclaration(p) ||
+        ts.isClassDeclaration(p) ||
+        ts.isBindingElement(p)) &&
+      p.name === id
+    )
+      return false;
+    for (let q: ts.Node = p; q; q = q.parent) if (ts.isTypeNode(q)) return false;
+    return true;
+  };
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (callee.kind === ts.SyntaxKind.ImportKeyword && !literal(node.arguments[0]))
+        out.add(line(node));
+      // module.require / module["require"]: never followed, whatever the specifier.
+      if (
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "require") ||
+        (ts.isElementAccessExpression(callee) &&
+          ts.isStringLiteralLike(unwrap(callee.argumentExpression)) &&
+          (unwrap(callee.argumentExpression) as ts.StringLiteralLike).text === "require")
+      ) {
+        const target = unwrap(callee.expression);
+        if (ts.isIdentifier(target) && target.text === "module") out.add(line(node));
+      }
+    }
+    if (ts.isIdentifier(node) && node.text === "require" && reference(node) && !shadowed(node)) {
+      let up: ts.Node = node;
+      while (ts.isParenthesizedExpression(up.parent)) up = up.parent;
+      const call = up.parent;
+      const direct = ts.isCallExpression(call) && call.expression === up;
+      if (!direct || !literal(call.arguments[0])) out.add(line(node));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(src);
+  return [...out].sort((x, y) => x - y);
 }
 
 let outDir = "";
@@ -147,33 +237,37 @@ describe("the import graph of the real build", () => {
   // What the bundler cannot follow: a load whose specifier is computed at run time. esbuild leaves it
   // in the bundle unresolved, so it is in no metafile edge. Refused in every module the build loads.
   it("has no computed import() or require() in any module the build loads", () => {
-    const computed: string[] = [];
-    for (const file of Object.keys(meta.inputs)) {
-      if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
-      const path = join(API, file);
-      const src = ts.createSourceFile(
-        path,
-        readFileSync(path, "utf8"),
-        ts.ScriptTarget.Latest,
-        true,
+    const computed = Object.keys(meta.inputs)
+      .filter((file) => /\.[cm]?[jt]sx?$/.test(file))
+      .flatMap((file) =>
+        computedLoads(file, readFileSync(join(API, file), "utf8")).map((line) => `${file}:${line}`),
       );
-      const visit = (node: ts.Node) => {
-        if (ts.isCallExpression(node)) {
-          const callee = node.expression;
-          const loader =
-            callee.kind === ts.SyntaxKind.ImportKeyword ||
-            (ts.isIdentifier(callee) && callee.text === "require");
-          const arg = node.arguments[0];
-          if (loader && !(arg && ts.isStringLiteralLike(arg)))
-            computed.push(
-              `${relative(API, path)}:${src.getLineAndCharacterOfPosition(node.pos).line + 1}`,
-            );
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(src);
-    }
     expect(computed).toEqual([]);
+  });
+
+  it("tells a computed or indirect load from one the bundler follows", () => {
+    const lines = (text: string) => computedLoads("x.ts", text);
+    // Followed by esbuild (checked: each is a metafile edge), so not refused.
+    expect(
+      lines('require("./a.js");\nimport("./b.js");\n(require)("./c.js");\nimport(("./d.js"));'),
+    ).toEqual([]);
+    expect(lines("import(`./e.js`);")).toEqual([]);
+    // Computed or indirect: no edge, refused.
+    expect(lines("require(name);")).toEqual([1]);
+    expect(lines("import(name);")).toEqual([1]);
+    expect(lines("(require)(name);")).toEqual([1]);
+    expect(lines("((require))(name);")).toEqual([1]);
+    expect(lines('(0, require)("./a.js");')).toEqual([1]);
+    expect(lines("const load = require;\nload(name);")).toEqual([1]);
+    expect(lines('module.require("./a.js");\nmodule["require"]("./b.js");')).toEqual([1, 2]);
+    // A local binding named require is not the loader.
+    expect(
+      lines("function f(require: (n: string) => unknown) {\n  return require(name);\n}"),
+    ).toEqual([]);
+    expect(lines("{\n  const require = (n: string) => n;\n  require(name);\n}")).toEqual([]);
+    expect(lines("const o = { require: 1 };\no.require;")).toEqual([]);
+    // A binding in a sibling block does not hide the loader.
+    expect(lines("{\n  const require = 1;\n}\nrequire(name);")).toEqual([4]);
   });
 });
 
