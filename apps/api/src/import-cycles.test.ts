@@ -206,26 +206,32 @@ function cycleThrough(graph: Map<string, string[]>, start: string): string[] | n
 }
 
 // Whether a boot module checks the scorer configuration, unconditionally at its top level, before
-// the statement that first starts the queue: a bad configuration must stop the API before it
-// takes any job.
+// it runs anything else of its own: a bad configuration must stop the API before it takes any job,
+// whatever the queue start is called. Only imports, declarations (functions, types) and the proof
+// check (assertProofConfig(), which reads env only) may come first.
 function checksBeforeQueue(text: string): boolean {
   const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
-  const calls = (node: ts.Node, name: string): boolean =>
-    (ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === name) ||
-    (ts.forEachChild(node, (child) => calls(child, name) || undefined) ?? false);
-  const checkAt = file.statements.findIndex(
-    (s) =>
-      ts.isExpressionStatement(s) &&
-      ts.isCallExpression(s.expression) &&
-      ts.isIdentifier(s.expression.expression) &&
-      s.expression.expression.text === "assertScoringConfig" &&
-      s.expression.arguments.length === 1 &&
-      s.expression.arguments[0]?.getText(file) === "env",
+  const callOf = (s: ts.Statement, name: string, arg?: string) =>
+    ts.isExpressionStatement(s) &&
+    ts.isCallExpression(s.expression) &&
+    ts.isIdentifier(s.expression.expression) &&
+    s.expression.expression.text === name &&
+    s.expression.arguments.length === (arg ? 1 : 0) &&
+    (!arg || s.expression.arguments[0]?.getText(file) === arg);
+  const checkAt = file.statements.findIndex((s) => callOf(s, "assertScoringConfig", "env"));
+  return (
+    checkAt >= 0 &&
+    file.statements
+      .slice(0, checkAt)
+      .every(
+        (s) =>
+          ts.isImportDeclaration(s) ||
+          ts.isFunctionDeclaration(s) ||
+          ts.isInterfaceDeclaration(s) ||
+          ts.isTypeAliasDeclaration(s) ||
+          callOf(s, "assertProofConfig"),
+      )
   );
-  const queueAt = file.statements.findIndex((s) => calls(s, "startQueue"));
-  return checkAt >= 0 && queueAt > checkAt;
 }
 
 // Every module loaded, directly or not, from `starts` (themselves included).
@@ -429,6 +435,16 @@ describe("the bot's import graph", () => {
     expect(checksBeforeQueue(queue)).toBe(false);
     expect(checksBeforeQueue(`if (later) ${check}\n${queue}`)).toBe(false);
     expect(checksBeforeQueue(`function boot() { ${check} }\n${queue}`)).toBe(false);
+    // An early queue start under another name, and a helper only declared before the check.
+    const alias = 'import { startQueue as sq } from "./jobs/queue.js";';
+    expect(checksBeforeQueue([alias, "await sq();", check, queue].join("\n"))).toBe(false);
+    expect(checksBeforeQueue([alias, "const go = sq;", check, "await go();"].join("\n"))).toBe(
+      false,
+    );
+    const helper = "async function boot() { await startQueue(); }";
+    expect(
+      checksBeforeQueue([helper, "assertProofConfig();", check, "await boot();"].join("\n")),
+    ).toBe(true);
   });
 
   it("reads the edges a cycle is made of: every import() counts, type-only imports do not", () => {
