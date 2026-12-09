@@ -136,18 +136,25 @@ const WORKSPACE = new Map(
     }),
 );
 
-// Where @hyphae/<name>[/<sub>] leads: the file its package.json exports for that subpath (a string,
-// or the import/default condition). None if the package or the subpath is unknown.
+// Where @hyphae/<name>[/<sub>] leads: the files its package.json exports for that subpath. None if
+// the package or the subpath is unknown.
 function resolveWorkspace(spec: string, packages: Map<string, string>): string[] {
   const [scope, name, ...rest] = spec.split("/");
   const dir = packages.get(`${scope}/${name}`);
   if (!dir) return [];
   const exportsMap = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).exports ?? {};
   const entry = exportsMap[rest.length > 0 ? `./${rest.join("/")}` : "."];
-  const target = typeof entry === "string" ? entry : (entry?.import ?? entry?.default);
-  if (typeof target !== "string") return [];
-  const path = resolve(dir, target);
-  return existsSync(path) && statSync(path).isFile() ? [path] : [];
+  // Every target the entry names, under any condition (require, import, default, nested): the
+  // build picks one by the importer's kind, and the guard follows them all.
+  const targets = (value: unknown): string[] =>
+    typeof value === "string"
+      ? [value]
+      : value && typeof value === "object"
+        ? Object.values(value).flatMap(targets)
+        : [];
+  return [...new Set(targets(entry))]
+    .map((target) => resolve(dir, target))
+    .filter((path) => existsSync(path) && statSync(path).isFile());
 }
 
 // The graph of every module under `root` and of every file they load, wherever it is (a JS module,
@@ -367,6 +374,29 @@ describe("the bot's import graph", () => {
         "../packages/core/src/index.ts",
         "bot/index.ts",
       ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("follows every condition a workspace package exports, whichever the build picks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      const src = join(dir, "src");
+      const core = join(dir, "packages", "core");
+      mkdirSync(join(src, "bot"), { recursive: true });
+      mkdirSync(core, { recursive: true });
+      const exportsMap = { ".": { require: "./runner.cjs", default: "./safe.js" } };
+      writeFileSync(join(core, "package.json"), JSON.stringify({ exports: exportsMap }));
+      writeFileSync(join(core, "runner.cjs"), 'require("../../src/bot/index.js");');
+      writeFileSync(join(core, "safe.js"), "export const a = 1;");
+      writeFileSync(join(src, "bot", "index.ts"), 'require("@hyphae/core");');
+      const graph = importGraph(sources(src), src, new Map([["@hyphae/core", core]]));
+      expect(graph.get("bot/index.ts")).toEqual([
+        "../packages/core/runner.cjs",
+        "../packages/core/safe.js",
+      ]);
+      expect(cycleThrough(graph, "bot/index.ts")).not.toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
