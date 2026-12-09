@@ -50,13 +50,30 @@ function runtimeImports(text: string): string[] {
     }
     if (spec && ts.isStringLiteral(spec) && spec.text.startsWith(".")) found.push(spec.text);
   }
+  const loads = (arg: ts.Expression | undefined) => {
+    let target = arg;
+    while (target && ts.isParenthesizedExpression(target)) target = target.expression;
+    if (!target || !ts.isStringLiteralLike(target)) found.push(UNRESOLVED);
+    else if (target.text.startsWith(".")) found.push(target.text);
+  };
+  // CommonJS loads count too: require() and `import x = require()` (a .cts module, or a JS one).
+  // A require made by createRequire is refused, as the guard cannot follow what it is called as.
   const atLoad = (node: ts.Node): void => {
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      let target: ts.Expression | undefined = node.arguments[0];
-      while (target && ts.isParenthesizedExpression(target)) target = target.expression;
-      if (!target || !ts.isStringLiteralLike(target)) found.push(UNRESOLVED);
-      else if (target.text.startsWith(".")) found.push(target.text);
-    }
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+      loads(node.arguments[0]);
+    else if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "require"
+    )
+      loads(node.arguments[0]);
+    else if (
+      ts.isImportEqualsDeclaration(node) &&
+      !node.isTypeOnly &&
+      ts.isExternalModuleReference(node.moduleReference)
+    )
+      loads(node.moduleReference.expression);
+    else if (ts.isIdentifier(node) && node.text === "createRequire") found.push(UNRESOLVED);
     ts.forEachChild(node, atLoad);
   };
   ts.forEachChild(file, atLoad);
@@ -141,6 +158,26 @@ describe("the bot's import graph", () => {
     }
   });
 
+  it("follows a CommonJS load: require() and import = require()", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      mkdirSync(join(dir, "bot", "commands"), { recursive: true });
+      writeFileSync(join(dir, "bot", "index.ts"), 'import "./commands/effort.js";');
+      writeFileSync(join(dir, "bot", "commands", "effort.ts"), 'import "../bridge.cjs";');
+      writeFileSync(join(dir, "bot", "bridge.cts"), 'import tail = require("./tail.cjs");');
+      writeFileSync(join(dir, "bot", "tail.cts"), 'module.exports = require("./index.js");');
+      expect(cycleThrough(importGraph(sources(dir), dir), "bot/index.ts")).toEqual([
+        "bot/index.ts",
+        "bot/commands/effort.ts",
+        "bot/bridge.cts",
+        "bot/tail.cts",
+        "bot/index.ts",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("can see where every load-time import leads", () => {
     expect([...graph].filter(([, edges]) => edges.includes(UNRESOLVED)).map(([f]) => f)).toEqual(
       [],
@@ -193,6 +230,12 @@ describe("the bot's import graph", () => {
       'export { type L } from "./l.js";',
       'export * from "./m.js";',
       '// import { n } from "./n.js";',
+      'const r = require("./r.cjs");',
+      'import s = require("./s.cjs");',
+      'import type S2 = require("./s2.cjs");',
+      "const u = require(name);",
+      'const y = require("zod");',
+      'import { createRequire } from "node:module";',
     ].join("\n");
     expect(runtimeImports(text)).toEqual([
       "./a.js",
@@ -208,6 +251,10 @@ describe("the bot's import graph", () => {
       "./iife.js",
       "./t.js",
       "./p.js",
+      UNRESOLVED,
+      "./r.cjs",
+      "./s.cjs",
+      UNRESOLVED,
       UNRESOLVED,
     ]);
     const cyclic = new Map([
