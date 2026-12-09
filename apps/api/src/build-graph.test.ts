@@ -84,32 +84,26 @@ function computedLoads(file: string, text: string): number[] {
     ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
   const literal = (e: ts.Expression | undefined) => !!e && ts.isStringLiteralLike(unwrap(e));
   const line = (n: ts.Node) => src.getLineAndCharacterOfPosition(n.getStart(src)).line + 1;
+  // Whether a declared name binds `require`, destructured ({ require }, [require], { a: require }) or not.
+  const binds = (name: ts.BindingName): boolean =>
+    ts.isIdentifier(name)
+      ? name.text === "require"
+      : name.elements.some((e) => ts.isBindingElement(e) && binds(e.name));
   const declares = (statements: ts.NodeArray<ts.Statement>) =>
     statements.some(
       (st) =>
         (ts.isVariableStatement(st) &&
-          st.declarationList.declarations.some(
-            (d) => ts.isIdentifier(d.name) && d.name.text === "require",
-          )) ||
+          st.declarationList.declarations.some((d) => binds(d.name))) ||
         ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) &&
           st.name?.text === "require"),
     );
   // Whether `require` here is a local binding: a parameter or declaration of an enclosing scope.
   const shadowed = (node: ts.Node): boolean => {
     for (let p = node.parent; p; p = p.parent) {
-      if (
-        ts.isFunctionLike(p) &&
-        p.parameters.some((q) => ts.isIdentifier(q.name) && q.name.text === "require")
-      )
-        return true;
+      if (ts.isFunctionLike(p) && p.parameters.some((q) => binds(q.name))) return true;
       if ((ts.isBlock(p) || ts.isSourceFile(p) || ts.isModuleBlock(p)) && declares(p.statements))
         return true;
-      if (
-        ts.isCatchClause(p) &&
-        p.variableDeclaration &&
-        ts.isIdentifier(p.variableDeclaration.name) &&
-        p.variableDeclaration.name.text === "require"
-      )
+      if (ts.isCatchClause(p) && p.variableDeclaration && binds(p.variableDeclaration.name))
         return true;
     }
     return false;
@@ -266,6 +260,14 @@ describe("the import graph of the real build", () => {
     ).toEqual([]);
     expect(lines("{\n  const require = (n: string) => n;\n  require(name);\n}")).toEqual([]);
     expect(lines("const o = { require: 1 };\no.require;")).toEqual([]);
+    // Destructured, too.
+    expect(
+      lines(
+        "function f({ require }: { require: (n: string) => unknown }, name: string) {\n  return require(name);\n}",
+      ),
+    ).toEqual([]);
+    expect(lines("const { a: [require] } = deps;\nrequire(name);")).toEqual([]);
+    expect(lines("try {} catch ({ require }) {\n  require(name);\n}")).toEqual([]);
     // A binding in a sibling block does not hide the loader.
     expect(lines("{\n  const require = 1;\n}\nrequire(name);")).toEqual([4]);
   });
