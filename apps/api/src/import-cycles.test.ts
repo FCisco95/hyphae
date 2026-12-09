@@ -108,6 +108,16 @@ const posix = (path: string) => path.split(sep).join("/");
 // the file itself, and, as a bundler resolves an extensionless or directory load, the file with
 // each extension and the directory's index. Every file that exists is an edge (a bundler picks one
 // of them; the guard cannot know which).
+// A directory with a package.json loads its main (and module) file, if it names one.
+function packageMain(dir: string): string[] {
+  const manifest = join(dir, "package.json");
+  if (!existsSync(manifest)) return [];
+  const { main, module } = JSON.parse(readFileSync(manifest, "utf8"));
+  return [main, module]
+    .filter((f): f is string => typeof f === "string")
+    .map((f) => resolve(dir, f));
+}
+
 const EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
 
 function resolveLocal(from: string, spec: string): string[] {
@@ -118,6 +128,7 @@ function resolveLocal(from: string, spec: string): string[] {
       : []),
     base,
     ...EXTENSIONS.map((ext) => base + ext),
+    ...packageMain(base),
     ...EXTENSIONS.map((ext) => join(base, `index${ext}`)),
   ];
   return candidates.filter((path) => existsSync(path) && statSync(path).isFile());
@@ -407,11 +418,23 @@ describe("the bot's import graph", () => {
     try {
       mkdirSync(join(dir, "bot", "dir"), { recursive: true });
       writeFileSync(join(dir, "bot", "index.ts"), 'import "./bridge.cjs";');
-      writeFileSync(join(dir, "bot", "bridge.cts"), 'require("./config");\nrequire("./dir");');
+      writeFileSync(
+        join(dir, "bot", "bridge.cts"),
+        'require("./config");\nrequire("./dir");\nrequire("./adapter");',
+      );
       writeFileSync(join(dir, "bot", "config.js"), "module.exports = {};");
       writeFileSync(join(dir, "bot", "dir", "index.ts"), 'import "../index.js";');
+      mkdirSync(join(dir, "bot", "adapter"));
+      writeFileSync(join(dir, "bot", "adapter", "package.json"), '{ "main": "runner.cjs" }');
+      writeFileSync(join(dir, "bot", "adapter", "runner.cjs"), 'require("../index.js");');
+      writeFileSync(join(dir, "bot", "adapter", "index.js"), "module.exports = {};");
       const graph = importGraph(sources(dir), dir);
-      expect(graph.get("bot/bridge.cts")).toEqual(["bot/config.js", "bot/dir/index.ts"]);
+      expect(graph.get("bot/bridge.cts")).toEqual([
+        "bot/config.js",
+        "bot/dir/index.ts",
+        "bot/adapter/runner.cjs",
+        "bot/adapter/index.js",
+      ]);
       expect(cycleThrough(graph, "bot/index.ts")).toEqual([
         "bot/index.ts",
         "bot/bridge.cts",
