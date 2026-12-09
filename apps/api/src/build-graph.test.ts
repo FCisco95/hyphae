@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "tsup";
@@ -74,6 +74,50 @@ function cycles(graph: Map<string, string[]>): string[][] {
   return out;
 }
 
+// Whether `id` is a reference to a binding nobody declared in an enclosing scope (a global such as
+// require or module), not a property name, a declared name, a type, or a local of the same name.
+function isFreeReference(id: ts.Identifier): boolean {
+  const name = id.text;
+  // Whether a declared name binds `name`, destructured ({ x }, [x], { a: x }) or not.
+  const binds = (b: ts.BindingName): boolean =>
+    ts.isIdentifier(b)
+      ? b.text === name
+      : b.elements.some((e) => ts.isBindingElement(e) && binds(e.name));
+  const declares = (statements: ts.NodeArray<ts.Statement>) =>
+    statements.some(
+      (st) =>
+        (ts.isVariableStatement(st) &&
+          st.declarationList.declarations.some((d) => binds(d.name))) ||
+        ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === name),
+    );
+  const p = id.parent;
+  if (ts.isPropertyAccessExpression(p) && p.name === id) return false;
+  if (ts.isQualifiedName(p) && p.right === id) return false;
+  if (ts.isBindingElement(p) && p.propertyName === id) return false;
+  if (
+    (ts.isPropertyAssignment(p) ||
+      ts.isMethodDeclaration(p) ||
+      ts.isPropertyDeclaration(p) ||
+      ts.isPropertySignature(p) ||
+      ts.isVariableDeclaration(p) ||
+      ts.isParameter(p) ||
+      ts.isFunctionDeclaration(p) ||
+      ts.isClassDeclaration(p) ||
+      ts.isBindingElement(p)) &&
+    p.name === id
+  )
+    return false;
+  for (let q: ts.Node = p; q; q = q.parent) if (ts.isTypeNode(q)) return false;
+  for (let q = id.parent; q; q = q.parent) {
+    if (ts.isFunctionLike(q) && q.parameters.some((r) => binds(r.name))) return false;
+    if ((ts.isBlock(q) || ts.isSourceFile(q) || ts.isModuleBlock(q)) && declares(q.statements))
+      return false;
+    if (ts.isCatchClause(q) && q.variableDeclaration && binds(q.variableDeclaration.name))
+      return false;
+  }
+  return true;
+}
+
 // The lines of `text` with a load esbuild cannot follow. esbuild follows import() and require() called
 // directly (parentheses aside) with a literal specifier. Refused: either with a computed specifier,
 // any other use of the free require (aliased, `(0, require)`, passed on), and module.require.
@@ -84,51 +128,6 @@ function computedLoads(file: string, text: string): number[] {
     ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
   const literal = (e: ts.Expression | undefined) => !!e && ts.isStringLiteralLike(unwrap(e));
   const line = (n: ts.Node) => src.getLineAndCharacterOfPosition(n.getStart(src)).line + 1;
-  // Whether a declared name binds `require`, destructured ({ require }, [require], { a: require }) or not.
-  const binds = (name: ts.BindingName): boolean =>
-    ts.isIdentifier(name)
-      ? name.text === "require"
-      : name.elements.some((e) => ts.isBindingElement(e) && binds(e.name));
-  const declares = (statements: ts.NodeArray<ts.Statement>) =>
-    statements.some(
-      (st) =>
-        (ts.isVariableStatement(st) &&
-          st.declarationList.declarations.some((d) => binds(d.name))) ||
-        ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) &&
-          st.name?.text === "require"),
-    );
-  // Whether `require` here is a local binding: a parameter or declaration of an enclosing scope.
-  const shadowed = (node: ts.Node): boolean => {
-    for (let p = node.parent; p; p = p.parent) {
-      if (ts.isFunctionLike(p) && p.parameters.some((q) => binds(q.name))) return true;
-      if ((ts.isBlock(p) || ts.isSourceFile(p) || ts.isModuleBlock(p)) && declares(p.statements))
-        return true;
-      if (ts.isCatchClause(p) && p.variableDeclaration && binds(p.variableDeclaration.name))
-        return true;
-    }
-    return false;
-  };
-  // A reference to the value `require`, not a property name, a declared name or a type.
-  const reference = (id: ts.Identifier) => {
-    const p = id.parent;
-    if (ts.isPropertyAccessExpression(p) && p.name === id) return false;
-    if (ts.isQualifiedName(p) && p.right === id) return false;
-    if (
-      (ts.isPropertyAssignment(p) ||
-        ts.isMethodDeclaration(p) ||
-        ts.isPropertyDeclaration(p) ||
-        ts.isPropertySignature(p) ||
-        ts.isVariableDeclaration(p) ||
-        ts.isParameter(p) ||
-        ts.isFunctionDeclaration(p) ||
-        ts.isClassDeclaration(p) ||
-        ts.isBindingElement(p)) &&
-      p.name === id
-    )
-      return false;
-    for (let q: ts.Node = p; q; q = q.parent) if (ts.isTypeNode(q)) return false;
-    return true;
-  };
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
       const callee = unwrap(node.expression);
@@ -145,13 +144,39 @@ function computedLoads(file: string, text: string): number[] {
         if (ts.isIdentifier(target) && target.text === "module") out.add(line(node));
       }
     }
-    if (ts.isIdentifier(node) && node.text === "require" && reference(node) && !shadowed(node)) {
+    if (ts.isIdentifier(node) && node.text === "require" && isFreeReference(node)) {
       let up: ts.Node = node;
       while (ts.isParenthesizedExpression(up.parent)) up = up.parent;
       const call = up.parent;
       const direct = ts.isCallExpression(call) && call.expression === up;
       if (!direct || !literal(call.arguments[0])) out.add(line(node));
     }
+    ts.forEachChild(node, visit);
+  };
+  visit(src);
+  return [...out].sort((x, y) => x - y);
+}
+
+// The lines of a built bundle file with a load left unresolved. Whatever spelling the source used, a
+// load esbuild followed is gone from its output (inlined, or an import of an external package); one it
+// did not follow is still there: a free require, __require (esbuild's shim), module or exports (an ESM
+// bundle has none), an import() of a computed specifier, or getBuiltinModule (a way to createRequire).
+// Not covered, by any check here: eval, new Function and other code built from strings at run time.
+function unresolvedLoads(file: string, text: string): number[] {
+  const src = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const out = new Set<number>();
+  const line = (n: ts.Node) => src.getLineAndCharacterOfPosition(n.getStart(src)).line + 1;
+  const LOADERS = new Set(["require", "__require", "module", "exports"]);
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      !(node.arguments[0] && ts.isStringLiteralLike(node.arguments[0]))
+    )
+      out.add(line(node));
+    if (ts.isIdentifier(node) && LOADERS.has(node.text) && isFreeReference(node))
+      out.add(line(node));
+    if (ts.isIdentifier(node) && node.text === "getBuiltinModule") out.add(line(node));
     ts.forEachChild(node, visit);
   };
   visit(src);
@@ -226,6 +251,32 @@ describe("the import graph of the real build", () => {
       ["e", ["a"]],
     ]);
     expect(cycles(graph)).toEqual([["a", "b", "c"], ["d"]]);
+  });
+
+  // The check that does not depend on how a load is spelled: the bundle esbuild wrote, as Fly runs it.
+  it("leaves no unresolved load in the built bundle", () => {
+    const left = readdirSync(outDir)
+      .filter((f) => f.endsWith(".js"))
+      .flatMap((f) =>
+        unresolvedLoads(f, readFileSync(join(outDir, f), "utf8")).map((line) => `${f}:${line}`),
+      );
+    expect(left).toEqual([]);
+  });
+
+  it("finds an unresolved load in bundle output, however it is called", () => {
+    const lines = (text: string) => unresolvedLoads("out.js", text);
+    expect(lines('import "./a.js";\nimport("pkg");\nconst s = "require";\no.require;')).toEqual([]);
+    expect(lines('require?.("./a.js");')).toEqual([1]);
+    expect(lines('__require("pkg");')).toEqual([1]);
+    expect(lines("const r = require;")).toEqual([1]);
+    expect(lines('module.require("./a.js");\nexports.x = 1;')).toEqual([1, 2]);
+    expect(lines("import(name);")).toEqual([1]);
+    expect(lines('process.getBuiltinModule("module");')).toEqual([1]);
+    expect(lines("function f({ require }) {\n  return require(name);\n}")).toEqual([]);
+    // esbuild's own renaming of such a parameter.
+    expect(
+      lines("(({ require: require2 }, name) => require2(name))({ require: String });"),
+    ).toEqual([]);
   });
 
   // What the bundler cannot follow: a load whose specifier is computed at run time. esbuild leaves it
