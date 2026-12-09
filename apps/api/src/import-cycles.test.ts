@@ -40,11 +40,12 @@ const UNRESOLVED = "<unresolved import()>";
 function runtimeImports(text: string): string[] {
   const file = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, false);
   const found: string[] = [];
-  // A relative specifier is followed; a package import (#...), an absolute path or a file: URL is
+  // A relative specifier, or a workspace package (@hyphae/*, bundled into the API by tsup.config.ts),
+  // is followed; a package import (#...), an absolute path or a file: URL is
   // local too but not followed, so it is refused; a bare package name is outside the API.
   // Loading node:module is refused too: its createRequire makes a loader the guard cannot follow.
   const local = (text: string) => {
-    if (text.startsWith(".")) found.push(text);
+    if (text.startsWith(".") || text.startsWith("@hyphae/")) found.push(text);
     else if (text === "module" || text === "node:module") found.push(UNRESOLVED);
     else if (/^(#|\/|file:)/.test(text)) found.push(UNRESOLVED);
   };
@@ -119,10 +120,41 @@ function resolveLocal(from: string, spec: string): string[] {
   return candidates.filter((path) => existsSync(path) && statSync(path).isFile());
 }
 
+// The workspace packages the API bundles, by name: packages/<dir> with its package.json name.
+const PACKAGES = join(SRC, "..", "..", "..", "packages");
+const WORKSPACE = new Map(
+  readdirSync(PACKAGES, { withFileTypes: true })
+    .filter(
+      (entry) => entry.isDirectory() && existsSync(join(PACKAGES, entry.name, "package.json")),
+    )
+    .map((entry) => {
+      const dir = join(PACKAGES, entry.name);
+      return [JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name as string, dir];
+    }),
+);
+
+// Where @hyphae/<name>[/<sub>] leads: the file its package.json exports for that subpath (a string,
+// or the import/default condition). None if the package or the subpath is unknown.
+function resolveWorkspace(spec: string, packages: Map<string, string>): string[] {
+  const [scope, name, ...rest] = spec.split("/");
+  const dir = packages.get(`${scope}/${name}`);
+  if (!dir) return [];
+  const exportsMap = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).exports ?? {};
+  const entry = exportsMap[rest.length > 0 ? `./${rest.join("/")}` : "."];
+  const target = typeof entry === "string" ? entry : (entry?.import ?? entry?.default);
+  if (typeof target !== "string") return [];
+  const path = resolve(dir, target);
+  return existsSync(path) && statSync(path).isFile() ? [path] : [];
+}
+
 // The graph of every module under `root` and of every file they load, wherever it is (a JS module,
 // or a source outside `root`, keyed by its path relative to `root`). A local edge that resolves to
 // no file is UNRESOLVED, which the graph test refuses, instead of being dropped.
-function importGraph(files: string[], root: string): Map<string, string[]> {
+function importGraph(
+  files: string[],
+  root: string,
+  packages: Map<string, string> = WORKSPACE,
+): Map<string, string[]> {
   const graph = new Map<string, string[]>();
   const queue = [...files];
   for (const file of queue) {
@@ -131,7 +163,12 @@ function importGraph(files: string[], root: string): Map<string, string[]> {
     const edges: string[] = [];
     if (/\.[mc]?[jt]sx?$/.test(file))
       for (const spec of runtimeImports(readFileSync(file, "utf8"))) {
-        const targets = spec === UNRESOLVED ? [] : resolveLocal(file, spec);
+        const targets =
+          spec === UNRESOLVED
+            ? []
+            : spec.startsWith("@hyphae/")
+              ? resolveWorkspace(spec, packages)
+              : resolveLocal(file, spec);
         if (targets.length === 0) edges.push(UNRESOLVED);
         for (const target of targets) {
           edges.push(posix(relative(root, target)));
@@ -291,6 +328,39 @@ describe("the bot's import graph", () => {
 
   it("can see where every load-time import of the bot, the API and the worker leads", () => {
     expect(blindSpots(graph, ["bot/index.ts", "server.ts", "worker.ts"])).toEqual([]);
+  });
+
+  it("follows a bundled workspace package (@hyphae/*) through its exports", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyphae-cycles-"));
+    try {
+      const src = join(dir, "src");
+      const core = join(dir, "packages", "core");
+      mkdirSync(join(src, "bot", "commands"), { recursive: true });
+      mkdirSync(join(core, "src"), { recursive: true });
+      writeFileSync(
+        join(core, "package.json"),
+        JSON.stringify({ exports: { ".": "./src/index.ts" } }),
+      );
+      writeFileSync(join(core, "src", "index.ts"), 'import "../../../src/bot/index.js";');
+      writeFileSync(join(src, "bot", "index.ts"), 'import "./commands/raid.js";');
+      writeFileSync(
+        join(src, "bot", "commands", "raid.ts"),
+        'import { a } from "@hyphae/core";\nimport "@hyphae/nope";\nimport "zod";',
+      );
+      const graph = importGraph(sources(src), src, new Map([["@hyphae/core", core]]));
+      expect(graph.get("bot/commands/raid.ts")).toEqual([
+        "../packages/core/src/index.ts",
+        UNRESOLVED,
+      ]);
+      expect(cycleThrough(graph, "bot/index.ts")).toEqual([
+        "bot/index.ts",
+        "bot/commands/raid.ts",
+        "../packages/core/src/index.ts",
+        "bot/index.ts",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("resolves an extensionless or directory load as a bundler does", () => {
