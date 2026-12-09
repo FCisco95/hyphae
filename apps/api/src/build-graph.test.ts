@@ -180,7 +180,7 @@ describe("the import graph of the real build", () => {
 // The boot order, from what really runs: the built server.js and worker.js in a child process with no secrets
 // (placeholder values only) and no network. A preload records the first of these and ends the
 // process there: the queue start itself (PgBoss.prototype.start, the instance the bundle loads from
-// node_modules), an outbound connection, a fetch.
+// node_modules), a server's listen() (HTTP included), an outbound connection, a fetch.
 const PRELOAD = `
 import net from "node:net";
 import { PgBoss } from "pg-boss";
@@ -190,6 +190,9 @@ net.Socket.prototype.connect = function (...args) {
   const o = typeof args[0] === "object" ? args[0] : { port: args[0], host: args[1] };
   seen("connect " + (o.path ?? (o.host ?? "localhost") + ":" + o.port));
   return connect.apply(this, args);
+};
+net.Server.prototype.listen = function () {
+  seen("listen");
 };
 globalThis.fetch = async (url) => seen("fetch " + String(url));
 function seen(what) {
@@ -254,7 +257,7 @@ describe.each(["server.js", "worker.js"])("the boot of %s, run for real", (entry
       "scoring: TYPESAFE_API_KEY is not set",
     ],
   ])(
-    "stops on %s before any connection, the queue's included",
+    "stops on %s before it listens or connects, the queue's start included",
     (_, env, error) => {
       const run = boot(entry, env);
       expect(run.events).toEqual([]);
