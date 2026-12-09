@@ -79,7 +79,10 @@ function runtimeImports(text: string): string[] {
     while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
     return (
       (ts.isIdentifier(callee) && callee.text === "require") ||
-      (ts.isPropertyAccessExpression(callee) && callee.name.text === "require")
+      (ts.isPropertyAccessExpression(callee) &&
+        callee.name.text === "require" &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "module")
     );
   };
   // CommonJS loads count too: require() and `import x = require()` (a .cts module, or a JS one).
@@ -478,6 +481,7 @@ describe("the bot's import graph", () => {
       'import { createRequire } from "node:module";',
       'const pr = (require)("./pr.cjs");',
       'const mr = module.require("./mr.cjs");',
+      "policy.require(true);",
     ].join("\n");
     expect(runtimeImports(text)).toEqual([
       "./a.js",
