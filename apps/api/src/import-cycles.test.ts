@@ -156,6 +156,23 @@ function cycleThrough(graph: Map<string, string[]>, start: string): string[] | n
   return null;
 }
 
+// Every module loaded, directly or not, from `starts` (themselves included).
+function reach(graph: Map<string, string[]>, starts: string[]): Set<string> {
+  const seen = new Set(starts);
+  const queue = [...starts];
+  for (const node of queue)
+    for (const next of graph.get(node) ?? [])
+      if (!seen.has(next) && seen.add(next)) queue.push(next);
+  return seen;
+}
+
+// The modules, among those `entries` load, that have an import the guard cannot follow. Only
+// these matter: a module none of them loads (the wallet page's browser bundle, link/page) cannot
+// close a cycle through bot/index.ts or change what the API and the worker load.
+function blindSpots(graph: Map<string, string[]>, entries: string[]): string[] {
+  return [...reach(graph, entries)].filter((m) => graph.get(m)?.includes(UNRESOLVED));
+}
+
 describe("the bot's import graph", () => {
   const graph = importGraph(sources(SRC), SRC);
 
@@ -237,10 +254,18 @@ describe("the bot's import graph", () => {
     }
   });
 
-  it("can see where every load-time import leads", () => {
-    expect([...graph].filter(([, edges]) => edges.includes(UNRESOLVED)).map(([f]) => f)).toEqual(
-      [],
-    );
+  it("can see where every load-time import of the bot, the API and the worker leads", () => {
+    expect(blindSpots(graph, ["bot/index.ts", "server.ts", "worker.ts"])).toEqual([]);
+  });
+
+  it("refuses an unresolved import only in a module the protected entry points load", () => {
+    const graph = new Map([
+      ["bot/index.ts", ["bot/a.ts"]],
+      ["bot/a.ts", [UNRESOLVED]],
+      ["link/page/client.ts", [UNRESOLVED]],
+    ]);
+    expect(blindSpots(graph, ["bot/index.ts"])).toEqual(["bot/a.ts"]);
+    expect(blindSpots(graph, ["server.ts"])).toEqual([]);
   });
 
   it("keeps the effort and submit commands off the reward job runner", () => {
@@ -252,16 +277,8 @@ describe("the bot's import graph", () => {
   });
 
   it("still checks the scorer configuration when the API boots", () => {
-    const reach = (start: string) => {
-      const seen = new Set([start]);
-      const queue = [start];
-      for (const node of queue)
-        for (const next of graph.get(node) ?? [])
-          if (!seen.has(next) && seen.add(next)) queue.push(next);
-      return seen;
-    };
-    expect(reach("server.ts").has("jobs/reward-jobs.ts")).toBe(false);
-    expect(reach("worker.ts").has("jobs/reward-jobs.ts")).toBe(true);
+    expect(reach(graph, ["server.ts"]).has("jobs/reward-jobs.ts")).toBe(false);
+    expect(reach(graph, ["worker.ts"]).has("jobs/reward-jobs.ts")).toBe(true);
     expect(graph.get("server.ts")).toContain("scoring/boot-check.ts");
     expect(readFileSync(join(SRC, "server.ts"), "utf8")).toMatch(/^assertScoringConfig\(env\);$/m);
   });
