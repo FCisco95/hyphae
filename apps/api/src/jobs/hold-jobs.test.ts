@@ -11,6 +11,7 @@ const m = vi.hoisted(() => ({
   options: [] as unknown[],
   signals: [] as unknown[],
   failCopySend: null as string | null,
+  evaluation: { status: "not_ready", reason: "epoch_closed" } as Record<string, unknown>,
 }));
 vi.mock("../db.js", () => ({ db: { tag: "db" } }));
 vi.mock("../env.js", () => ({
@@ -28,12 +29,15 @@ vi.mock("./queue.js", () => ({
     dailyPostCopy: "daily-post-copy",
   },
   boss: {
-    send: async (queue: string, data: unknown, options?: unknown) => {
+    send: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
+      if (options?.singletonKey && options.singletonKey === m.failCopySend) {
+        throw new Error("queue down");
+      }
       m.sent.push({ queue, data });
       m.options.push(options);
       return "job";
     },
-    // The sweep's copy-check re-send: insert, or raise the waiting job's priority.
+    // The sweep's copy-check re-send for a due post: insert, or raise the waiting jobs' priority.
     upsert: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
       if (options?.singletonKey === m.failCopySend) throw new Error("queue down");
       m.sent.push({ queue, data });
@@ -75,6 +79,7 @@ vi.mock("../rewards/copy.js", () => ({
 vi.mock("../member-journey/queue-db.js", () => ({
   submissionQueueDb: (tx: unknown) => ({ in: tx }),
 }));
+vi.mock("../rewards/evaluation.js", () => ({ runEvaluation: async () => m.evaluation }));
 vi.mock("../rewards/recovery.js", () => ({
   strandedWork: async () => ({ evaluations: [], retrievals: [], notifications: [] }),
   decisionNotified: async () => false,
@@ -90,9 +95,8 @@ vi.mock("../payout/hold-gate.js", () => ({
   },
 }));
 
-const { checkDailyPostCopy, checkEpochHolds, closeRewardEpoch, recoverRewardWork } = await import(
-  "./reward-jobs.js"
-);
+const { checkDailyPostCopy, checkEpochHolds, closeRewardEpoch, evaluateReward, recoverRewardWork } =
+  await import("./reward-jobs.js");
 
 beforeEach(() => {
   m.sent = [];
@@ -102,6 +106,7 @@ beforeEach(() => {
   m.options = [];
   m.signals = [];
   m.failCopySend = null;
+  m.evaluation = { status: "not_ready", reason: "epoch_closed" };
 });
 
 describe("hold-check jobs", () => {
@@ -139,6 +144,8 @@ describe("hold-check jobs", () => {
     expect(String(errors[0]?.[0])).toContain("payout_policies");
   });
 
+  // A due post's re-send raises every waiting job of the post (match "all"); a post not yet due
+  // is only inserted when none waits, so a sweep never lowers a priority a due post was given.
   it("the recovery sweep re-sends each lost copy check under its post's key and priority", async () => {
     const k1 = { communityId: "c1", contributionId: "k1" };
     const k2 = { communityId: "c1", contributionId: "k2" };
@@ -153,8 +160,8 @@ describe("hold-check jobs", () => {
       { queue: "daily-post-copy", data: k2 },
     ]);
     expect(m.options.slice(1)).toEqual([
-      { upsert: { singletonKey: "k1", priority: 1 } },
-      { upsert: { singletonKey: "k2", priority: 0 } },
+      { upsert: { singletonKey: "k1", priority: 1, match: "all" } },
+      { singletonKey: "k2" },
     ]);
   });
 
@@ -217,6 +224,25 @@ describe("hold-check jobs", () => {
       { startAfter: new Date(5_000), db: { in: { tag: "tx" } } },
       { singletonKey: "k1", priority: 1, db: { in: { tag: "tx" } } },
     ]);
+  });
+
+  // A daily post's nomination made before its reach window ends: its job comes back at that
+  // instant instead of waiting for the recovery sweep.
+  it("an evaluation that came before its target was ready is queued again for that instant", async () => {
+    const job = { communityId: "c1", target: { nominationId: "n1" } };
+    m.evaluation = {
+      status: "not_ready",
+      reason: "waiting_for_reach",
+      retryAt: new Date(9_000),
+    };
+    await evaluateReward(job);
+    expect(m.sent).toEqual([{ queue: "reward-evaluation", data: job }]);
+    expect(m.options).toEqual([{ startAfter: new Date(9_000) }]);
+
+    m.sent = [];
+    m.evaluation = { status: "not_ready", reason: "epoch_closed" };
+    await evaluateReward(job);
+    expect(m.sent).toEqual([]);
   });
 
   it("a hold-check job runs the checks with the process's checker", async () => {

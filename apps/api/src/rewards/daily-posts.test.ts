@@ -564,9 +564,11 @@ describe("scoring a daily post", () => {
     expect((await s.reach(id, 21 * HOUR, 900, 10 * HOUR)).status).toBe(200);
 
     const m = model(82);
+    // The job comes back when the window ends (jobs/reward-jobs.ts evaluateReward).
     expect(await s.evaluate(id, 2 * HOUR, m)).toEqual({
       status: "not_ready",
       reason: "waiting_for_reach",
+      retryAt: new Date(T0.getTime() + HOUR + MIN + DAY),
     });
     expect(m.prompts).toHaveLength(0);
     const scored = await s.evaluate(id, HOUR + MIN + DAY, m);
@@ -905,6 +907,9 @@ describe("scoring a daily post", () => {
     // A job past its expiry stops before reading and leaves nothing behind.
     await expect(s.copyCheck(id, 2 * HOUR, { signal: AbortSignal.abort() })).rejects.toThrow();
     expect(await checked()).toBeNull();
+    // So does a run past its own deadline, even when nothing aborted it: it never commits late.
+    await expect(s.copyCheck(id, 2 * HOUR, { deadlineMs: -1 })).rejects.toThrow(/deadline/);
+    expect(await checked()).toBeNull();
     expect(await s.copyCheck(id, 2 * HOUR)).toEqual(["stored"]);
     expect(await checked()).toBeInstanceOf(Date);
     expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);
@@ -1164,6 +1169,39 @@ describe("the recovery sweep", () => {
       .from(rewardIntakes)
       .where(eq(rewardIntakes.contributionId, id));
     expect(intake?.capture).toMatchObject({ source: "organic_x_api" });
+  });
+});
+
+describe("the recovery sweep and a daily post's nomination", () => {
+  it("leaves the nomination alone until its reach window ends: its own job comes back then", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    const [post] = await t.db
+      .select({ memberId: dailyPosts.memberId })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, id));
+    const nominated = await nominate(
+      t.db,
+      {
+        communityId: s.community.id,
+        memberId: post?.memberId as string,
+        contributionId: id,
+        idempotencyKey: randomUUID(),
+      },
+      { clock: clockAt(2 * HOUR) },
+    );
+    if (nominated.status !== "nominated") throw new Error(nominated.status);
+    const sweep = (ms: number) =>
+      strandedWork(t.db, { now: new Date(T0.getTime() + ms), graceMs: 10 * MIN });
+    const mine = (w: Awaited<ReturnType<typeof sweep>>) =>
+      w.evaluations.filter(
+        (e) => "nominationId" in e.target && e.target.nominationId === nominated.nomination.id,
+      );
+    // Settled past the grace, but its post is not ready to score: no job re-sent every sweep.
+    expect(mine(await sweep(3 * HOUR))).toEqual([]);
+    expect(mine(await sweep(HOUR + MIN + DAY + 5 * MIN))).toEqual([]);
+    expect(mine(await sweep(HOUR + MIN + DAY + 11 * MIN))).toHaveLength(1);
   });
 });
 

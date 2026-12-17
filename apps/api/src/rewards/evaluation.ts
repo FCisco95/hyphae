@@ -146,7 +146,8 @@ const engineFor = (deps: JevEngines, version: string): JevDeps | undefined =>
 export type BeginResult =
   | { status: "begun"; dispatch: Dispatch; request: ScorerRequest; purpose: RewardPurpose }
   | { status: "exists"; dispatch: Dispatch; ageMs: number }
-  | { status: "not_ready"; reason: string };
+  // retryAt: when the same target is ready, for a wait that ends at a known instant.
+  | { status: "not_ready"; reason: string; retryAt?: Date };
 
 // Step 1 of a fenced dispatch (O2): commit the dispatch row, and with it the slot's new fence,
 // before any network call. From that commit on, the call may have happened.
@@ -213,10 +214,11 @@ export async function beginDispatch(
     if (now.getTime() >= epoch.closesAt.getTime()) {
       return { status: "not_ready", reason: "epoch_closed" };
     }
-    // A daily post waits for its reach window; the delayed job and the recovery sweep come back.
+    // A daily post waits for its reach window; the delayed job, the job that came early (it is
+    // queued again for then: jobs/reward-jobs.ts evaluateReward) and the recovery sweep come back.
     const scoreAfter = scoreAfterOf(intake.capture);
     if (scoreAfter && now.getTime() < scoreAfter.getTime()) {
-      return { status: "not_ready", reason: "waiting_for_reach" };
+      return { status: "not_ready", reason: "waiting_for_reach", retryAt: scoreAfter };
     }
     // Nor is it scored before its cross-week copy answer is stored (copy.ts runCopyCheck, on its
     // own queue, which queues the evaluation again once it has stored the answer), so neither the
@@ -715,7 +717,7 @@ export interface EvaluationDeps extends RewardDeps, JevEngines {
 
 export type RunResult =
   | CompleteResult
-  | { status: "not_ready"; reason: string }
+  | { status: "not_ready"; reason: string; retryAt?: Date }
   | { status: "already_completed" | "pending_reconciliation" }
   | { status: "in_flight"; recheckAfterMs: number };
 

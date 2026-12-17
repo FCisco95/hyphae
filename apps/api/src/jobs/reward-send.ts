@@ -26,6 +26,10 @@ export const RETRIEVAL_DELAY_SECONDS: Record<number, number> = { 2: 60, 3: 300 }
 export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
   boss.send(QUEUES.rewardEvaluation, job, startAfter ? { startAfter } : {});
 
+// The same job to start at an instant: a job that came before its target was ready.
+export const sendEvaluationAt = (job: RewardEvaluationJob, startAfter: Date) =>
+  boss.send(QUEUES.rewardEvaluation, job, { startAfter });
+
 // The same job inserted in the caller's transaction (member-journey/queue-db.ts, as the raid
 // receipts do): it commits with the rows that need it, or not at all. A daily post's admission
 // queues its evaluation this way.
@@ -42,10 +46,17 @@ export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
     priority,
     db: submissionQueueDb(tx),
   });
-// The sweep's re-send inserts the job, or raises the waiting one's priority once its post is due
-// (upsert edits a created or retry job in place; the priority only ever rises with time).
+// The sweep's re-send inserts the job when none waits. For a post already due it also raises
+// every waiting (created or retry) job of the post to priority 1 in place; a priority is never
+// lowered, so a sweep that read the clock before a post fell due leaves its jobs as they are.
 export const sendCopyCheck = (job: CopyCheckJob, priority: number) =>
-  boss.upsert(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId, priority });
+  priority > 0
+    ? boss.upsert(QUEUES.dailyPostCopy, job, {
+        singletonKey: job.contributionId,
+        priority,
+        match: "all",
+      })
+    : boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

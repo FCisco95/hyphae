@@ -236,7 +236,12 @@ describe("a daily post's copy-check job", () => {
     boss.on("error", () => {});
     await boss.start();
     // As jobs/queue.ts creates it: at most one waiting and one running per post.
-    await boss.createQueue(queue, { policy: "stately" });
+    await boss.createQueue(queue, {
+      policy: "stately",
+      retryLimit: 5,
+      retryDelay: 5,
+      expireInSeconds: 120,
+    });
   });
   afterAll(async () => {
     await boss.stop({ graceful: false });
@@ -262,7 +267,11 @@ describe("a daily post's copy-check job", () => {
     // The sweep's upsert (jobs/reward-send.ts sendCopyCheck) raises the waiting job's priority
     // once its post is due, in place.
     expect(
-      await boss.upsert(queue, job, { singletonKey: job.contributionId, priority: 1 }),
+      await boss.upsert(queue, job, {
+        singletonKey: job.contributionId,
+        priority: 1,
+        match: "all",
+      }),
     ).toMatchObject({ updated: 1, inserted: 0 });
     const [raised] = await boss.findJobs(queue, { data: job });
     expect((raised as { priority?: number } | undefined)?.priority).toBe(1);
@@ -271,6 +280,46 @@ describe("a daily post's copy-check job", () => {
     expect(running?.data).toEqual(job);
     expect(await again()).not.toBeNull();
     expect(await again()).toBeNull();
+  });
+
+  it("raises every waiting job of a post once it is due, and the default would not", async () => {
+    const own = `${queue}-due`;
+    await boss.createQueue(own, {
+      policy: "stately",
+      retryLimit: 5,
+      retryDelay: 5,
+      expireInSeconds: 120,
+    });
+    const job = { communityId: randomUUID(), contributionId: randomUUID() };
+    const part = () => boss.send(own, job, { singletonKey: job.contributionId, priority: 0 });
+    expect(await part()).not.toBeNull();
+    // A run that fails waits to retry beside the next part it queued: two waiting jobs, one key.
+    const [running] = await boss.fetch(own);
+    expect(await part()).not.toBeNull();
+    await boss.fail(own, running?.id as string);
+    const waiting = async () =>
+      (await boss.findJobs(own, { data: job }))
+        .filter((j) => j.state === "created" || j.state === "retry")
+        .map((j) => ({ state: j.state, priority: (j as { priority?: number }).priority }))
+        .sort((x, y) => x.state.localeCompare(y.state));
+    expect(await waiting()).toEqual([
+      { state: "created", priority: 0 },
+      { state: "retry", priority: 0 },
+    ]);
+    // pg-boss's default edits the newest match only: the retry would stay behind.
+    await boss.upsert(own, job, { singletonKey: job.contributionId, priority: 1 });
+    expect(await waiting()).toEqual([
+      { state: "created", priority: 1 },
+      { state: "retry", priority: 0 },
+    ]);
+    // jobs/reward-send.ts sendCopyCheck for a due post: every waiting job.
+    expect(
+      await boss.upsert(own, job, { singletonKey: job.contributionId, priority: 1, match: "all" }),
+    ).toMatchObject({ inserted: 0 });
+    expect(await waiting()).toEqual([
+      { state: "created", priority: 1 },
+      { state: "retry", priority: 1 },
+    ]);
   });
 
   it("leaves neither post nor job when the copy-check insert takes none", async () => {

@@ -127,6 +127,9 @@ export async function strandedWork(
         inArray(rewardNominations.state, ["ready", "pending_evidence"]),
         gt(epochs.closesAt, input.now),
         lte(rewardNominations.updatedAt, settled),
+        // Nor is a daily post's nomination stranded before its reach window ends: its job comes
+        // back then (jobs/reward-jobs.ts evaluateReward).
+        sql`coalesce((${rewardIntakes.capture} ->> 'scoreAfter')::timestamptz, ${rewardIntakes.acceptedAt}) <= ${settled.toISOString()}::timestamptz`,
         noLiveSlotDispatch,
       ),
     );

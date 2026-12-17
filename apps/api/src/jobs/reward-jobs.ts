@@ -39,6 +39,7 @@ import {
   sendCopyCheck,
   sendCopyCheckIn,
   sendEvaluation,
+  sendEvaluationAt,
   sendEvaluationIn,
   sendRetrieval,
 } from "./reward-send.js";
@@ -115,6 +116,12 @@ export async function evaluateReward(job: RewardEvaluationJob): Promise<void> {
   console.log(JSON.stringify({ job: "reward-evaluation", ...job, status: result.status }));
   if (result.status === "in_flight") {
     await sendEvaluation(job, Math.ceil(result.recheckAfterMs / 1000));
+    return;
+  }
+  // A job that came before its target could be scored (a daily post's nomination made before the
+  // reach window ends) comes back at that instant, not only on the recovery sweep.
+  if (result.status === "not_ready" && result.retryAt) {
+    await sendEvaluationAt(job, result.retryAt);
     return;
   }
   const outcome = outcomeOf(result);

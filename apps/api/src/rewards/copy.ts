@@ -17,7 +17,7 @@ import {
   rewardIntakes,
   rewardNominations,
 } from "@hyphae/db";
-import { and, asc, between, eq, gt, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { dbClock, RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { copyCheckPriority } from "./daily-posts.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
@@ -71,14 +71,16 @@ async function scanEarlier(
 ): Promise<Scan> {
   const length = post.key.chars.length;
   if (length === 0) return { copyOf: null };
-  const paid = sql`(select d.point_units from ${rewardDecisions} d where d.contribution_id = ${dailyPosts.contributionId} and d.affects_allocation order by d.revision desc limit 1)`;
+  const lowest = Math.floor((length * thresholdBps) / BPS);
+  const highest = Math.ceil((length * BPS) / thresholdBps);
   let after = from;
   for (let read = 0; read < limits.pages; read++) {
     limits.signal?.throwIfAborted();
-    // The page: the next posts in admission order, read from the index alone. The keyset is
-    // the stored post's own row, so a page boundary never rounds.
-    const walked = await tx
-      .select({ contributionId: dailyPosts.contributionId })
+    // The page: the next posts in admission order, from the index daily_posts_order. The keyset
+    // is the stored post's own row, so a page boundary never rounds. Every query below reads only
+    // this page's posts by their keys, so a page's work never grows with the history.
+    const walked: { contributionId: string; copyLength: number }[] = await tx
+      .select({ contributionId: dailyPosts.contributionId, copyLength: dailyPosts.copyLength })
       .from(dailyPosts)
       .where(
         and(
@@ -92,29 +94,44 @@ async function scanEarlier(
       .orderBy(asc(dailyPosts.createdAt), asc(dailyPosts.contributionId))
       .limit(limits.pageSize);
     if (walked.length === 0) return { copyOf: null };
-    // Of those, the ones that could be this post's original.
-    const candidates = await tx
-      .select({ contributionId: dailyPosts.contributionId, text: contributions.text })
-      .from(dailyPosts)
-      .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
-      .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
-      .innerJoin(contributions, eq(contributions.id, dailyPosts.contributionId))
-      .where(
-        and(
-          inArray(
-            dailyPosts.contributionId,
-            walked.map((w) => w.contributionId),
-          ),
-          lte(epochs.closesAt, before),
-          between(
-            dailyPosts.copyLength,
-            Math.floor((length * thresholdBps) / BPS),
-            Math.ceil((length * BPS) / thresholdBps),
-          ),
-          sql`${paid} > 0`,
-        ),
-      );
-    const textOf = new Map(candidates.map((c) => [c.contributionId, c.text]));
+    // Of those, the ones long enough to be this post's original, then the ones that earned (the
+    // latest revision that counts toward the week, by reward_decisions_contribution_revision),
+    // then their texts by primary key. Posts admitted before this week opened belong to weeks
+    // that closed by then.
+    const sized = walked
+      .filter((w) => w.copyLength >= lowest && w.copyLength <= highest)
+      .map((w) => w.contributionId);
+    const earned = new Set(
+      sized.length === 0
+        ? []
+        : (
+            await tx
+              .selectDistinctOn([rewardDecisions.contributionId], {
+                contributionId: rewardDecisions.contributionId,
+                pointUnits: rewardDecisions.pointUnits,
+              })
+              .from(rewardDecisions)
+              .where(
+                and(
+                  inArray(rewardDecisions.contributionId, sized),
+                  eq(rewardDecisions.affectsAllocation, true),
+                ),
+              )
+              .orderBy(asc(rewardDecisions.contributionId), desc(rewardDecisions.revision))
+          )
+            .filter((d) => d.pointUnits > 0n)
+            .map((d) => d.contributionId),
+    );
+    const textOf = new Map(
+      earned.size === 0
+        ? []
+        : (
+            await tx
+              .select({ id: contributions.id, text: contributions.text })
+              .from(contributions)
+              .where(inArray(contributions.id, [...earned]))
+          ).map((c) => [c.id, c.text]),
+    );
     for (const { contributionId } of walked) {
       const text = textOf.get(contributionId);
       if (text === undefined) continue;
@@ -139,6 +156,8 @@ export interface CopyCheckDeps extends RewardDeps {
   pagesPerJob?: number;
   // pg-boss's signal: a job past its expiry stops between pages and its transaction rolls back.
   signal?: AbortSignal | undefined;
+  // How long one run may take before it commits (RUN_DEADLINE_MS); a slower run rolls back.
+  deadlineMs?: number;
   // Both insert in this job's transaction (jobs/reward-send.ts sendEvaluationIn, sendCopyCheckIn).
   sendEvaluationIn: (
     tx: Db,
@@ -149,6 +168,10 @@ export interface CopyCheckDeps extends RewardDeps {
 }
 
 export type CopyCheckResult = "stored" | "continued" | "skipped";
+
+// A run commits only within this long of its start, well inside the queue's 120-second expiry
+// (jobs/queue.ts), so a run pg-boss has given up on never commits: the retry redoes the part.
+const RUN_DEADLINE_MS = 90_000;
 
 // The copy-check job (queued in the admission's transaction, and again by the recovery sweep),
 // outside the community lock and apart from scoring: a daily post is never scored without its
@@ -169,6 +192,14 @@ export async function runCopyCheck(
   job: CopyCheckJob,
   deps: CopyCheckDeps,
 ): Promise<CopyCheckResult> {
+  const started = Date.now();
+  // Last, before the commit: a run past its deadline or its job's expiry writes nothing.
+  const inTime = () => {
+    deps.signal?.throwIfAborted();
+    if (Date.now() - started > (deps.deadlineMs ?? RUN_DEADLINE_MS)) {
+      throw new Error("copy-check: the run passed its deadline");
+    }
+  };
   return db.transaction(async (tx) => {
     // No statement and no lock wait runs long, whatever the history or the load.
     await tx.execute(sql`set local statement_timeout = '30s'`);
@@ -235,13 +266,14 @@ export async function runCopyCheck(
       },
     );
     // A run past its expiry writes nothing: the retry resumes from the stored progress.
-    deps.signal?.throwIfAborted();
+    inTime();
     if ("scannedTo" in scan) {
       await tx
         .update(dailyPosts)
         .set({ earlierCopyScannedTo: scan.scannedTo })
         .where(eq(dailyPosts.id, row.id));
       await deps.sendCopyCheckIn(tx, job, copyCheckPriority(scoreAfter, now));
+      inTime();
       return "continued";
     }
     await tx
@@ -278,6 +310,7 @@ export async function runCopyCheck(
       );
       if (!queued) throw new Error("copy-check: the queue took no evaluation job");
     }
+    inTime();
     return "stored";
   });
 }
