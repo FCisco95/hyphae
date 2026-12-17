@@ -2,7 +2,7 @@ import { z } from "zod";
 
 // The daily-post contract with Organic (private addendum 2026-12-17). Organic checks a member's
 // own original X post (own proven account, not a repost or reply, the coin's cashtag, posted
-// today, one a day, account ages) and forwards it here, signed like every /v1/integrations call;
+// today, one a day, X account at least 30 days old) and forwards it here, signed like every /v1/integrations call;
 // Hyphae admits it as a `post` contribution of the community's reward week and scores it against
 // the epoch's pinned rubric. The schemas below are the wire format, request and answer.
 
