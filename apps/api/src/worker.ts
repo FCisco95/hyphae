@@ -38,9 +38,9 @@ await boss.work<ScoreJob, unknown, typeof workOptions>(QUEUES.score, workOptions
 await boss.work<RewardEvaluationJob>(QUEUES.rewardEvaluation, { batchSize: 1 }, async ([job]) => {
   if (job) await evaluateReward(job.data);
 });
-// One consumer: copy checks run one at a time, apart from the evaluations above.
+// One consumer: copy-check parts run one at a time, apart from the evaluations above.
 await boss.work<CopyCheckJob>(QUEUES.dailyPostCopy, { batchSize: 1 }, async ([job]) => {
-  if (job) await checkDailyPostCopy(job.data);
+  if (job) await checkDailyPostCopy(job.data, job.signal);
 });
 await boss.work<RewardRetrievalJob>(QUEUES.rewardRetrieval, { batchSize: 1 }, async ([job]) => {
   if (job) await retrieveEvidence(job.data);

@@ -11,7 +11,7 @@ import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
-import { settleEarlierCopy } from "./copy.js";
+import { runCopyCheck } from "./copy.js";
 import { admitDailyPost, type QueueCopyCheckIn, type QueueEvaluationIn } from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
@@ -230,26 +230,35 @@ describe("a daily post's copy-check job", () => {
     boss = new PgBoss({ connectionString: url, schema });
     boss.on("error", () => {});
     await boss.start();
-    // As jobs/queue.ts creates it: one job queued or active per post.
-    await boss.createQueue(queue, { policy: "exclusive" });
+    // As jobs/queue.ts creates it: at most one waiting and one running per post.
+    await boss.createQueue(queue, { policy: "stately" });
   });
   afterAll(async () => {
     await boss.stop({ graceful: false });
   });
   // As jobs/reward-send.ts sends it.
-  const inTx: QueueCopyCheckIn = (tx, job) =>
-    boss.send(queue, job, { singletonKey: job.contributionId, db: submissionQueueDb(tx) });
+  const inTx: QueueCopyCheckIn = (tx, job, priority) =>
+    boss.send(queue, job, {
+      singletonKey: job.contributionId,
+      priority,
+      db: submissionQueueDb(tx),
+    });
 
-  it("is queued once in the admission's transaction, and the sweep's re-send is refused", async () => {
+  it("is queued once in the admission's transaction; a running part can queue the next", async () => {
     const c = await community();
     const r = await send(a, c.id, request(), { queueCopyCheck: inTx });
     if (r.status !== 201) throw new Error(JSON.stringify(r));
     const job = { communityId: c.id, contributionId: r.body.contribution_id };
     const jobs = await boss.findJobs(queue, { data: job });
     expect(jobs.map((j) => j.data)).toEqual([job]);
+    const again = () => boss.send(queue, job, { singletonKey: job.contributionId });
     // The recovery sweep sends it again while the first still waits: pg-boss keeps one.
-    expect(await boss.send(queue, job, { singletonKey: job.contributionId })).toBeNull();
-    expect(await boss.findJobs(queue, { data: job })).toHaveLength(1);
+    expect(await again()).toBeNull();
+    // Once it runs, the next part may wait behind it, and only one.
+    const [running] = await boss.fetch(queue);
+    expect(running?.data).toEqual(job);
+    expect(await again()).not.toBeNull();
+    expect(await again()).toBeNull();
   });
 
   it("leaves neither post nor job when the copy-check insert takes none", async () => {
@@ -265,6 +274,20 @@ describe("a daily post's copy-check job", () => {
 });
 
 describe("the cross-week copy answer", () => {
+  const fakes = {
+    sendEvaluationIn: async () => "evaluation",
+    sendCopyCheckIn: async () => "copy",
+  };
+
+  it("is decided by one run at a time: a second run waits, then finds it stored", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request());
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const job = { communityId: c.id, contributionId: r.body.contribution_id };
+    const results = await Promise.all([runCopyCheck(a, job, fakes), runCopyCheck(b, job, fakes)]);
+    expect(results.sort()).toEqual(["skipped", "stored"]);
+  });
+
   it("is decided without the community lock, so a long history never holds up reward writes", async () => {
     const c = await community();
     const r = await send(a, c.id, request());
@@ -281,7 +304,9 @@ describe("the cross-week copy answer", () => {
       released = true;
     });
     await held;
-    await settleEarlierCopy(a, { communityId: c.id, contributionId: r.body.contribution_id });
+    expect(
+      await runCopyCheck(a, { communityId: c.id, contributionId: r.body.contribution_id }, fakes),
+    ).toBe("stored");
     // Settled while the other writer still held the lock.
     expect(released).toBe(false);
     await holder;

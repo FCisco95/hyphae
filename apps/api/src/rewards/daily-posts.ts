@@ -42,7 +42,7 @@ import {
   type RewardDeps,
   withCommunityLock,
 } from "./config.js";
-import { type CopyCheckJob, DAILY_POST_COPY_CHARS } from "./copy.js";
+import type { CopyCheckJob } from "./copy.js";
 import type { EvaluationTarget } from "./evaluation.js";
 import {
   admitUnderLock,
@@ -160,6 +160,15 @@ async function replayOf(
   return { status: 201, body: row.response as DailyPostAccepted };
 }
 
+// The longest daily post the copy rule compares, in copyKey characters (copy.ts): admission
+// refuses a longer one, so every daily post is compared whole.
+export const DAILY_POST_COPY_CHARS = 4_000;
+
+// A post due to be scored goes before the others in the copy-check queue: its evaluation waits
+// only on that answer (copy.ts runCopyCheck).
+export const copyCheckPriority = (scoreAfter: Date, now: Date) =>
+  scoreAfter.getTime() <= now.getTime() ? 1 : 0;
+
 // Queues an admitted post's evaluation inside the admission's own transaction, to start at
 // `startAfter`, an instant (reward-send.ts sendEvaluationIn), and answers the job's id or null
 // when the queue took none. The post and its job commit together or not at all: a post admitted
@@ -174,7 +183,11 @@ export type QueueEvaluationIn = (
 
 // Queues the post's cross-week copy check the same way, to run now on its own queue (copy.ts
 // runCopyCheck; jobs/reward-send.ts sendCopyCheckIn), when its configuration has the copy rule.
-export type QueueCopyCheckIn = (tx: Db, job: CopyCheckJob) => Promise<string | null>;
+export type QueueCopyCheckIn = (
+  tx: Db,
+  job: CopyCheckJob,
+  priority: number,
+) => Promise<string | null>;
 
 export interface AdmitDailyPostInput {
   communityId: string;
@@ -373,10 +386,11 @@ export async function admitDailyPost(
       if (!job) throw new Error("daily-post: the queue took no evaluation job");
     }
     if (input.queueCopyCheck && payload.copy) {
-      const job = await input.queueCopyCheck(tx, {
-        communityId,
-        contributionId: intake.contributionId,
-      });
+      const job = await input.queueCopyCheck(
+        tx,
+        { communityId, contributionId: intake.contributionId },
+        copyCheckPriority(scoreAfter, now),
+      );
       if (!job) throw new Error("daily-post: the queue took no copy-check job");
     }
     return { status: 201, body, intake };

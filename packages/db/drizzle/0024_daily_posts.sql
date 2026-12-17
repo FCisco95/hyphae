@@ -30,6 +30,7 @@ CREATE TABLE "daily_posts" (
 	"copy_length" integer NOT NULL,
 	"earlier_copy_of" uuid,
 	"earlier_copy_checked_at" timestamp (3) with time zone,
+	"earlier_copy_scanned_to" uuid,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "daily_posts_hash" CHECK ("daily_posts"."request_hash" ~ '^[0-9a-f]{64}$'),
 	CONSTRAINT "daily_posts_x_ids" CHECK ("daily_posts"."x_post_id" ~ '^[1-9][0-9]{0,24}$' and "daily_posts"."x_author_id" ~ '^[1-9][0-9]{0,24}$'),
@@ -53,6 +54,7 @@ ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_member_id_members_id_fk" F
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_contribution_id_contributions_id_fk" FOREIGN KEY ("contribution_id") REFERENCES "public"."contributions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_task_id_tasks_id_fk" FOREIGN KEY ("task_id") REFERENCES "public"."tasks"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_earlier_copy_of_contributions_id_fk" FOREIGN KEY ("earlier_copy_of") REFERENCES "public"."contributions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_earlier_copy_scanned_to_contributions_id_fk" FOREIGN KEY ("earlier_copy_scanned_to") REFERENCES "public"."contributions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_community_id_communities_id_fk" FOREIGN KEY ("community_id") REFERENCES "public"."communities"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_member_id_members_id_fk" FOREIGN KEY ("member_id") REFERENCES "public"."members"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_post_reach_measured" ON "daily_post_reach" USING btree ("daily_post_id","measured_at");--> statement-breakpoint

@@ -36,6 +36,7 @@ afterAll(async () => t.close());
 
 let queued: { job: { communityId: string; target: EvaluationTarget }; startAfter: Date }[];
 let copyChecks: CopyCheckJob[];
+let copyPriorities: number[];
 let failQueue = false;
 let refuseJob = false;
 let failCopyQueue = false;
@@ -43,6 +44,7 @@ let refuseCopyJob = false;
 beforeEach(() => {
   queued = [];
   copyChecks = [];
+  copyPriorities = [];
   failQueue = false;
   refuseJob = false;
   failCopyQueue = false;
@@ -61,11 +63,12 @@ const ownRow = async (tx: Db, contributionId: string) => {
 const service = () =>
   dailyPostService(t.db, {
     clock: async () => NOW,
-    queueCopyCheck: async (tx, job) => {
+    queueCopyCheck: async (tx, job, priority) => {
       await ownRow(tx, job.contributionId);
       if (failCopyQueue) throw new Error("queue down");
       if (refuseCopyJob) return null;
       copyChecks.push(job);
+      copyPriorities.push(priority);
       return `copy-${copyChecks.length}`;
     },
     queue: async (tx, job, startAfter) => {
@@ -182,6 +185,8 @@ describe("the daily-post routes with the switch on", () => {
     expect(copyChecks).toEqual([
       { communityId: lane.community.id, contributionId: body.contribution_id },
     ]);
+    // Not due to be scored for a day: no priority.
+    expect(copyPriorities).toEqual([0]);
   });
 
   it.each([

@@ -1409,14 +1409,17 @@ export const dailyPosts = pgTable(
     // The text's length as the copy rule compares it (core copy-match.ts copyKey), so a later
     // week's post is compared only with earlier posts long enough to be its copy.
     copyLength: integer("copy_length").notNull(),
-    // The earlier week's earning daily post this one repeats, decided once under the community
-    // lock (rewards/copy.ts): those weeks are closed, so the answer never changes. Null with no
-    // checked_at: not checked yet.
+    // The earlier week's earning daily post this one repeats, decided once by the copy-check job
+    // (rewards/copy.ts runCopyCheck): those weeks are closed, so the answer never changes. Null
+    // with no checked_at: not checked yet.
     earlierCopyOf: uuid("earlier_copy_of").references(() => contributions.id),
     earlierCopyCheckedAt: timestamp("earlier_copy_checked_at", {
       withTimezone: true,
       precision: 3,
     }),
+    // How far the copy check has read the earlier weeks, in acceptance order: the last daily post
+    // it compared. Each job reads a bounded part and the next one resumes here.
+    earlierCopyScannedTo: uuid("earlier_copy_scanned_to").references(() => contributions.id),
     createdAt: createdAt(),
   },
   (t) => [

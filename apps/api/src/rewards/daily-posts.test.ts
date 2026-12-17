@@ -23,18 +23,26 @@ import { epochCommitments } from "../payout/commitments.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
 import { closeEpoch } from "./close.js";
 import { buildRewardConfigPayload, type Clock, setRewardIntakePaused } from "./config.js";
-import { runCopyCheck, settleEarlierCopy, strandedCopyChecks } from "./copy.js";
+import {
+  type CopyCheckDeps,
+  type CopyCheckJob,
+  type CopyCheckResult,
+  runCopyCheck,
+  strandedCopyChecks,
+} from "./copy.js";
 import {
   addDailyPostReach,
   admitDailyPost,
   DAILY_TASK_BRIEF,
   type DailyPostAdmission,
   dailyPostStatus,
+  dailyReach,
   reachLine,
   scoreAfterFor,
   usOf,
   withReach,
 } from "./daily-posts.js";
+import { appendCorrection } from "./decisions.js";
 import { beginDispatch, type EvaluationTarget, runEvaluation } from "./evaluation.js";
 import { admitContribution } from "./intake.js";
 import { strandedWork } from "./recovery.js";
@@ -121,19 +129,38 @@ function model(score = 82, flags: string[] = []) {
 
 async function lane(payload = dailyPayload) {
   const s = await seedRewardLane(t.db, payload);
-  // The evaluations the copy-check job queued once it stored an answer.
+  // The evaluations the copy-check job queued once it stored an answer, and the parts it handed on.
   const sent: { job: { communityId: string; target: EvaluationTarget }; startAfter: Date }[] = [];
-  const copyCheck = (contributionId: string, atMs: number) =>
-    runCopyCheck(
-      t.db,
-      { communityId: s.community.id, contributionId },
-      {
-        clock: clockAt(atMs),
-        send: async (job, startAfter) => {
-          sent.push({ job, startAfter });
-        },
-      },
-    );
+  const handedOn: { job: CopyCheckJob; priority: number }[] = [];
+  const copyCheckDeps = (atMs: number, extra: Partial<CopyCheckDeps> = {}): CopyCheckDeps => ({
+    clock: clockAt(atMs),
+    sendEvaluationIn: async (_tx, job, startAfter) => {
+      sent.push({ job, startAfter });
+      return `evaluation-${sent.length}`;
+    },
+    sendCopyCheckIn: async (_tx, job, priority) => {
+      handedOn.push({ job, priority });
+      return `copy-${handedOn.length}`;
+    },
+    ...extra,
+  });
+  // The copy-check job and every part it hands on, run as the worker would.
+  const copyCheck = async (
+    contributionId: string,
+    atMs: number,
+    extra: Partial<CopyCheckDeps> = {},
+  ) => {
+    const results: CopyCheckResult[] = [];
+    for (;;) {
+      const result = await runCopyCheck(
+        t.db,
+        { communityId: s.community.id, contributionId },
+        copyCheckDeps(atMs, extra),
+      );
+      results.push(result);
+      if (result !== "continued" || results.length > 50) return results;
+    }
+  };
   // By default the copy-check job runs as the worker would, as soon as the admission commits.
   const admit = async (req: DailyPostRequest, atMs: number, opts: { check?: boolean } = {}) => {
     const r = await admitDailyPost(
@@ -179,7 +206,7 @@ async function lane(payload = dailyPayload) {
       { communityId: s.community.id, contributionId },
       { clock: clockAt(atMs) },
     );
-  return { ...s, admit, copyCheck, sent, evaluate, reach, status };
+  return { ...s, admit, copyCheck, sent, handedOn, evaluate, reach, status };
 }
 
 const admitted = (r: DailyPostAdmission) => {
@@ -296,6 +323,32 @@ describe("admitDailyPost", () => {
       status: 409,
       error: "idempotency_conflict",
     });
+  });
+
+  it("queues the copy check with priority when the post is due to be scored at once", async () => {
+    const s = await lane();
+    const queued: number[] = [];
+    for (const at of [HOUR, WEEK - HOUR]) {
+      const req = request(at - MIN);
+      admitted(
+        await admitDailyPost(
+          t.db,
+          {
+            communityId: s.community.id,
+            keyId: "organic-test",
+            request: req,
+            requestHash: sha256Hex(canonicalJson(req)),
+            queueCopyCheck: async (_tx, _job, priority) => {
+              queued.push(priority);
+              return "copy";
+            },
+          },
+          { clock: clockAt(at) },
+        ),
+      );
+    }
+    // A day to wait, then the week's last hours, when scores_after is admission itself.
+    expect(queued).toEqual([0, 1]);
   });
 
   it("refuses what the request itself contradicts", async () => {
@@ -770,29 +823,58 @@ describe("scoring a daily post", () => {
         check: false,
       }),
     );
-    // One row a page: the original is on the third.
-    await settleEarlierCopy(
-      t.db,
-      { communityId: s.community.id, contributionId: copy.body.contribution_id },
-      { clock: clockAt(WEEK + HOUR + 2 * MIN), pageSize: 1 },
-    );
+    // One row a page and one page a job: the original is on the third, read by the third job,
+    // each part handing on the rest and resuming from the stored progress.
+    expect(
+      await s.copyCheck(copy.body.contribution_id, WEEK + HOUR + 2 * MIN, {
+        pageSize: 1,
+        pagesPerJob: 1,
+      }),
+    ).toEqual(["continued", "continued", "stored"]);
+    // Not yet due to be scored: no priority.
+    expect(s.handedOn.map((h) => h.priority)).toEqual([0, 0]);
     const [row] = await t.db
-      .select({ copyOf: dailyPosts.earlierCopyOf })
+      .select({ copyOf: dailyPosts.earlierCopyOf, scannedTo: dailyPosts.earlierCopyScannedTo })
       .from(dailyPosts)
       .where(eq(dailyPosts.contributionId, copy.body.contribution_id));
-    expect(row?.copyOf).toBe(week1[2]);
+    expect(row).toEqual({ copyOf: week1[2], scannedTo: week1[1] });
     await s.evaluate(copy.body.contribution_id, WEEK + HOUR + MIN + DAY, model(80));
     expect((await s.status(copy.body.contribution_id, WEEK + 2 * DAY))?.score?.points).toBe("0");
+  });
+
+  it("stores the answer only together with the evaluation it queues, and stops when told to", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
+    const id = r.body.contribution_id;
+    const checked = async () => {
+      const [row] = await t.db
+        .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+        .from(dailyPosts)
+        .where(eq(dailyPosts.contributionId, id));
+      return row?.checkedAt ?? null;
+    };
+    for (const failing of [
+      async () => {
+        throw new Error("queue down");
+      },
+      async () => null,
+    ]) {
+      await expect(s.copyCheck(id, 2 * HOUR, { sendEvaluationIn: failing })).rejects.toThrow();
+      // Rolled back: the retry stores it and queues the evaluation.
+      expect(await checked()).toBeNull();
+    }
+    // A job past its expiry stops before reading and leaves nothing behind.
+    await expect(s.copyCheck(id, 2 * HOUR, { signal: AbortSignal.abort() })).rejects.toThrow();
+    expect(await checked()).toBeNull();
+    expect(await s.copyCheck(id, 2 * HOUR)).toEqual(["stored"]);
+    expect(await checked()).toBeInstanceOf(Date);
+    expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);
   });
 
   it("never scans history for a post whose week has closed", async () => {
     const s = await lane();
     const r = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
-    await settleEarlierCopy(
-      t.db,
-      { communityId: s.community.id, contributionId: r.body.contribution_id },
-      { clock: clockAt(WEEK + MIN) },
-    );
+    expect(await s.copyCheck(r.body.contribution_id, WEEK + MIN)).toEqual(["skipped"]);
     const [row] = await t.db
       .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
       .from(dailyPosts)
@@ -819,6 +901,7 @@ describe("scoring a daily post", () => {
       { clock: clockAt(2 * HOUR) },
     );
     if (nominated.status !== "nominated") throw new Error(nominated.status);
+    expect((await s.reach(id, 3 * HOUR, 5_000, 2 * HOUR)).status).toBe(200);
     const target = { nominationId: nominated.nomination.id };
     const after = HOUR + MIN + DAY;
     const both = {
@@ -846,10 +929,35 @@ describe("scoring a daily post", () => {
     ]);
     expect((await run(after + 2 * MIN)).status).toBe("completed");
     const [decision] = await t.db
-      .select({ pointUnits: rewardDecisions.pointUnits })
+      .select()
       .from(rewardDecisions)
       .where(eq(rewardDecisions.contributionId, id));
     expect(decision?.pointUnits).toBeGreaterThan(0n);
+    // Effort and the reach bonus multiply; an operator's effort correction keeps the bonus.
+    const reach = await dailyReach(
+      t.db,
+      { contributionId: id, capture: { source: "organic_x_api" } },
+      rules,
+    );
+    expect(reach?.snapshot).not.toBeNull();
+    expect(decision?.multiplierBps).toBe(withReach(dailyPayload.effort.multiplierBps, reach));
+    const corrected = await appendCorrection(
+      t.db,
+      {
+        communityId: s.community.id,
+        contributionId: id,
+        expectedRevision: decision?.revision as number,
+        changes: { effort: "ineligible" },
+        reason: "The steps cannot be checked.",
+        evidenceRefs: [`contribution:${id}`],
+        actor: "operator",
+        idempotencyKey: randomUUID(),
+      },
+      { clock: clockAt(after + 3 * MIN) },
+    );
+    if (corrected.status !== "appended") throw new Error(corrected.status);
+    expect(corrected.decision.multiplierBps).toBe(withReach(10_000, reach));
+    expect(corrected.decision.multiplierBps).toBeGreaterThan(10_000);
   });
 
   it("is scored only once the copy-check job has stored its answer, and that job queues it", async () => {
@@ -891,7 +999,7 @@ describe("scoring a daily post", () => {
       },
     ]);
     // A second run finds the answer stored and queues nothing more.
-    await s.copyCheck(id, after + 2 * MIN);
+    expect(await s.copyCheck(id, after + 2 * MIN)).toEqual(["skipped"]);
     expect(s.sent).toHaveLength(1);
     expect((await s.evaluate(id, after + 2 * MIN, model(80))).status).toBe("completed");
   });
@@ -936,8 +1044,8 @@ describe("strandedCopyChecks", () => {
           graceMs: 10 * MIN,
         })
       )
-        .filter((j) => j.communityId === s.community.id)
-        .map((j) => j.contributionId)
+        .filter((j) => j.job.communityId === s.community.id)
+        .map((j) => j.job.contributionId)
         .sort();
     expect(await stranded(2 * HOUR + 5 * MIN)).toEqual([lost.body.contribution_id]);
     expect(await stranded(2 * HOUR + 11 * MIN)).toEqual(
@@ -945,6 +1053,15 @@ describe("strandedCopyChecks", () => {
     );
     // Once the week has closed the post can no longer be scored, so nothing is re-sent.
     expect(await stranded(WEEK + MIN)).toEqual([]);
+    // A post already due to be scored goes first.
+    const due = HOUR + MIN + DAY + MIN;
+    const listed = await strandedCopyChecks(t.db, {
+      now: new Date(T0.getTime() + due),
+      graceMs: 10 * MIN,
+    });
+    const priorityOf = (id: string) => listed.find((j) => j.job.contributionId === id)?.priority;
+    expect(priorityOf(lost.body.contribution_id)).toBe(1);
+    expect(priorityOf(fresh.body.contribution_id)).toBe(0);
     // A stored answer takes it off the list.
     await s.copyCheck(lost.body.contribution_id, 3 * HOUR);
     expect(await stranded(3 * HOUR)).toEqual([fresh.body.contribution_id]);

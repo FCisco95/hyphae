@@ -5,12 +5,14 @@ import {
   rewardConfigs,
   rewardDecisions,
   rewardDispatches,
+  rewardIntakes,
   rewardNominations,
   rewardSlots,
 } from "@hyphae/db";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { reconcileCopies } from "./copy.js";
+import { dailyReach, withReach } from "./daily-posts.js";
 import type { Decision } from "./evaluation.js";
 
 const NO_MULTIPLIER = 10_000;
@@ -141,11 +143,19 @@ export async function appendCorrectionIn(
       .from(rewardConfigs)
       .where(eq(rewardConfigs.id, latest.configId));
     if (!config) throw new Error(`reward: config ${latest.configId} missing`);
+    const payload = RewardConfigPayload.parse(config.payload);
     effort = input.changes.effort;
-    multiplierBps =
-      effort === "eligible"
-        ? RewardConfigPayload.parse(config.payload).effort.multiplierBps
-        : NO_MULTIPLIER;
+    // A daily post's reach bonus multiplies with effort, as scoring folded it in (evaluation.ts);
+    // its snapshots before the score are fixed, so it is the same bonus. Null for other work.
+    const [intake] = await tx
+      .select({ contributionId: rewardIntakes.contributionId, capture: rewardIntakes.capture })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, input.contributionId));
+    const reach = intake ? await dailyReach(tx, intake, payload.rubric.dailyPost) : null;
+    multiplierBps = withReach(
+      effort === "eligible" ? payload.effort.multiplierBps : NO_MULTIPLIER,
+      reach,
+    );
   }
 
   // Revision 1 always comes from a quality dispatch; its AI-pattern evidence bounds the cap.

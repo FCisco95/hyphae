@@ -5,8 +5,12 @@ const m = vi.hoisted(() => ({
   runs: [] as unknown[],
   checker: async () => ({ kind: "uncertain", reason: "not_configured" }) as const,
   settles: (async () => 0) as () => Promise<number>,
-  copyChecks: (async () => []) as () => Promise<{ communityId: string; contributionId: string }[]>,
+  copyChecks: (async () => []) as () => Promise<
+    { job: { communityId: string; contributionId: string }; priority: number }[]
+  >,
   options: [] as unknown[],
+  signals: [] as unknown[],
+  failCopySend: null as string | null,
 }));
 vi.mock("../db.js", () => ({ db: { tag: "db" } }));
 vi.mock("../env.js", () => ({
@@ -24,7 +28,10 @@ vi.mock("./queue.js", () => ({
     dailyPostCopy: "daily-post-copy",
   },
   boss: {
-    send: async (queue: string, data: unknown, options?: unknown) => {
+    send: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
+      if (queue === "daily-post-copy" && options?.singletonKey === m.failCopySend) {
+        throw new Error("queue down");
+      }
       m.sent.push({ queue, data });
       m.options.push(options);
       return "job";
@@ -40,17 +47,29 @@ vi.mock("../rewards/copy.js", () => ({
   openCopyEpochs: async () => [],
   reconcileEpoch: async () => undefined,
   strandedCopyChecks: () => m.copyChecks(),
-  // Stores an answer and queues the evaluation it held back, at the post's scoreAfter.
+  // Queues the evaluation it held back at the post's scoreAfter, and hands on the next part, both
+  // in its transaction; records the signal it was given.
   runCopyCheck: async (
     _db: unknown,
     job: { communityId: string; contributionId: string },
-    deps: { send: (job: unknown, startAfter: Date) => Promise<unknown> },
+    deps: {
+      signal?: AbortSignal;
+      sendEvaluationIn: (tx: unknown, job: unknown, startAfter: Date) => Promise<unknown>;
+      sendCopyCheckIn: (tx: unknown, job: unknown, priority: number) => Promise<unknown>;
+    },
   ) => {
-    await deps.send(
+    m.signals.push(deps.signal);
+    await deps.sendEvaluationIn(
+      { tag: "tx" },
       { communityId: job.communityId, target: { contributionId: job.contributionId } },
       new Date(5_000),
     );
+    await deps.sendCopyCheckIn({ tag: "tx" }, job, 1);
+    return "stored";
   },
+}));
+vi.mock("../member-journey/queue-db.js", () => ({
+  submissionQueueDb: (tx: unknown) => ({ in: tx }),
 }));
 vi.mock("../rewards/recovery.js", () => ({
   strandedWork: async () => ({ evaluations: [], retrievals: [], notifications: [] }),
@@ -77,6 +96,8 @@ beforeEach(() => {
   m.settles = async () => 0;
   m.copyChecks = async () => [];
   m.options = [];
+  m.signals = [];
+  m.failCopySend = null;
 });
 
 describe("hold-check jobs", () => {
@@ -114,15 +135,47 @@ describe("hold-check jobs", () => {
     expect(String(errors[0]?.[0])).toContain("payout_policies");
   });
 
-  it("the recovery sweep re-sends a lost copy check, one per post", async () => {
-    const job = { communityId: "c1", contributionId: "k1" };
-    m.copyChecks = async () => [job];
+  it("the recovery sweep re-sends each lost copy check under its post's key and priority", async () => {
+    const k1 = { communityId: "c1", contributionId: "k1" };
+    const k2 = { communityId: "c1", contributionId: "k2" };
+    m.copyChecks = async () => [
+      { job: k1, priority: 1 },
+      { job: k2, priority: 0 },
+    ];
     await recoverRewardWork();
     expect(m.sent).toEqual([
       { queue: "hold-check", data: { communityId: "c1", epochId: "e9" } },
-      { queue: "daily-post-copy", data: job },
+      { queue: "daily-post-copy", data: k1 },
+      { queue: "daily-post-copy", data: k2 },
     ]);
-    expect(m.options[1]).toEqual({ singletonKey: "k1" });
+    expect(m.options.slice(1)).toEqual([
+      { singletonKey: "k1", priority: 1 },
+      { singletonKey: "k2", priority: 0 },
+    ]);
+  });
+
+  it("the recovery sweep logs a failed copy-check send and still sends the rest", async () => {
+    const k1 = { communityId: "c1", contributionId: "k1" };
+    const k2 = { communityId: "c1", contributionId: "k2" };
+    m.copyChecks = async () => [
+      { job: k1, priority: 0 },
+      { job: k2, priority: 0 },
+    ];
+    m.failCopySend = "k1";
+    const errors: unknown[][] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      await expect(recoverRewardWork()).resolves.toBeUndefined();
+    } finally {
+      console.error = original;
+    }
+    expect(m.sent.map((x) => x.data)).toEqual([{ communityId: "c1", epochId: "e9" }, k2]);
+    expect(errors.map((e) => String(e[0]))).toEqual([
+      expect.stringContaining('"copyCheck":"failed"'),
+    ]);
   });
 
   it("the recovery sweep logs a failing copy-check list and still sends its other work", async () => {
@@ -145,15 +198,21 @@ describe("hold-check jobs", () => {
     ]);
   });
 
-  it("a copy-check job queues the evaluation it held back at that instant", async () => {
-    await checkDailyPostCopy({ communityId: "c1", contributionId: "k1" });
+  it("a copy-check job queues in its own transaction and stops on the job's signal", async () => {
+    const signal = new AbortController().signal;
+    await checkDailyPostCopy({ communityId: "c1", contributionId: "k1" }, signal);
+    expect(m.signals).toEqual([signal]);
     expect(m.sent).toEqual([
       {
         queue: "reward-evaluation",
         data: { communityId: "c1", target: { contributionId: "k1" } },
       },
+      { queue: "daily-post-copy", data: { communityId: "c1", contributionId: "k1" } },
     ]);
-    expect(m.options).toEqual([{ startAfter: new Date(5_000) }]);
+    expect(m.options).toEqual([
+      { startAfter: new Date(5_000), db: { in: { tag: "tx" } } },
+      { singletonKey: "k1", priority: 1, db: { in: { tag: "tx" } } },
+    ]);
   });
 
   it("a hold-check job runs the checks with the process's checker", async () => {

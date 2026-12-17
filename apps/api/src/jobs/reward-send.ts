@@ -32,20 +32,18 @@ export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
 export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: Date) =>
   boss.send(QUEUES.rewardEvaluation, job, { startAfter, db: submissionQueueDb(tx) });
 
-// The same job to start at an instant (a daily post's scoreAfter): the copy-check job queues the
-// evaluation its answer was holding back.
-export const sendEvaluationAt = (job: RewardEvaluationJob, startAfter: Date) =>
-  boss.send(QUEUES.rewardEvaluation, job, { startAfter });
-
-// A daily post's copy check, one queued or active per post (queue.ts); inserted in the admission's
-// transaction like its evaluation, and re-sent by the recovery sweep (a duplicate answers null).
-export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob) =>
+// A daily post's copy check, at most one waiting per post (queue.ts; a duplicate answers null):
+// inserted in the admission's transaction like its evaluation, by a run that hands on the rest of
+// its scan in that run's transaction, and by the recovery sweep. A post due to be scored has
+// priority 1 (rewards/copy.ts copyCheckPriority).
+export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
   boss.send(QUEUES.dailyPostCopy, job, {
     singletonKey: job.contributionId,
+    priority,
     db: submissionQueueDb(tx),
   });
-export const sendCopyCheck = (job: CopyCheckJob) =>
-  boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId });
+export const sendCopyCheck = (job: CopyCheckJob, priority: number) =>
+  boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId, priority });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

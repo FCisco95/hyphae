@@ -37,8 +37,9 @@ import {
   type RewardEvaluationJob,
   type RewardRetrievalJob,
   sendCopyCheck,
+  sendCopyCheckIn,
   sendEvaluation,
-  sendEvaluationAt,
+  sendEvaluationIn,
   sendRetrieval,
 } from "./reward-send.js";
 import { loadScoreTarget, scoreTarget, scoreText } from "./score-route.js";
@@ -93,10 +94,14 @@ function outcomeOf(result: RunResult): RewardOutcome | null {
   return null;
 }
 
-// A daily post's cross-week copy check, on its own queue so a long scan never holds up scoring.
-export async function checkDailyPostCopy(job: CopyCheckJob): Promise<void> {
-  await runCopyCheck(db, job, { send: sendEvaluationAt });
-  console.log(JSON.stringify({ job: "daily-post-copy", ...job }));
+// A part of a daily post's cross-week copy check, on its own queue apart from scoring.
+export async function checkDailyPostCopy(job: CopyCheckJob, signal?: AbortSignal): Promise<void> {
+  const result = await runCopyCheck(db, job, {
+    signal,
+    sendEvaluationIn,
+    sendCopyCheckIn,
+  });
+  console.log(JSON.stringify({ job: "daily-post-copy", ...job, result }));
 }
 
 export async function evaluateReward(job: RewardEvaluationJob): Promise<void> {
@@ -186,7 +191,14 @@ export async function recoverRewardWork(): Promise<void> {
       return [];
     },
   );
-  for (const job of copyChecks) await sendCopyCheck(job);
+  // One failed send must not stop the others or the work below.
+  for (const { job, priority } of copyChecks) {
+    await sendCopyCheck(job, priority).catch((e: unknown) =>
+      console.error(
+        JSON.stringify({ job: "reward-recovery", copyCheck: "failed", ...job, error: String(e) }),
+      ),
+    );
+  }
   const work = await strandedWork(db, { now, graceMs: RECOVERY_GRACE_MS });
   for (const job of work.evaluations) await sendEvaluation(job);
   for (const job of work.retrievals) await boss.send(QUEUES.rewardRetrieval, job);

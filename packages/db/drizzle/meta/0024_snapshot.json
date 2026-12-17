@@ -1,5 +1,5 @@
 {
-  "id": "f6dd200d-f917-4fe6-ab9b-b104705cb033",
+  "id": "ced8f3e7-909a-4617-8bdb-c510dccab2bf",
   "prevId": "d1a83e53-a540-496a-a5f4-f2eecc1d4093",
   "version": "7",
   "dialect": "postgresql",
@@ -451,6 +451,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "earlier_copy_scanned_to": {
+          "name": "earlier_copy_scanned_to",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -623,6 +629,15 @@
           "tableFrom": "daily_posts",
           "tableTo": "contributions",
           "columnsFrom": ["earlier_copy_of"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "daily_posts_earlier_copy_scanned_to_contributions_id_fk": {
+          "name": "daily_posts_earlier_copy_scanned_to_contributions_id_fk",
+          "tableFrom": "daily_posts",
+          "tableTo": "contributions",
+          "columnsFrom": ["earlier_copy_scanned_to"],
           "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
