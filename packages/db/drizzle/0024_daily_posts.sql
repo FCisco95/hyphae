@@ -66,4 +66,5 @@ CREATE UNIQUE INDEX "daily_posts_x_post" ON "daily_posts" USING btree ("communit
 CREATE INDEX "daily_posts_x_author" ON "daily_posts" USING btree ("community_id","x_author_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "organic_members_user" ON "organic_members" USING btree ("community_id","organic_user_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "organic_members_member" ON "organic_members" USING btree ("member_id");--> statement-breakpoint
+CREATE INDEX "reward_decisions_allocation_revision" ON "reward_decisions" USING btree ("contribution_id","revision") WHERE "reward_decisions"."affects_allocation";--> statement-breakpoint
 CREATE UNIQUE INDEX "tasks_daily_post_day" ON "tasks" USING btree ("community_id","opens_at") WHERE "tasks"."kind" = 'open' and "tasks"."target_url" is null and "tasks"."telegram_message_id" is null;

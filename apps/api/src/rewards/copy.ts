@@ -17,7 +17,7 @@ import {
   rewardIntakes,
   rewardNominations,
 } from "@hyphae/db";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { dbClock, RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { copyCheckPriority } from "./daily-posts.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
@@ -51,6 +51,10 @@ const EARLIER_PAGE = 500;
 const PAGES_PER_JOB = 4;
 
 type Scan = { copyOf: string | null } | { scannedTo: string };
+
+// A raw query's rows: postgres-js returns them, PGlite wraps them.
+const rowsOf = <T>(result: unknown): T[] =>
+  (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows) as T[];
 
 // The earlier weeks' earning daily post this one repeats (MYCEL 1.4.0), read after `from` (the
 // last post an earlier job read, or null) in admission order (daily_posts.created_at, which is
@@ -94,42 +98,34 @@ async function scanEarlier(
       .orderBy(asc(dailyPosts.createdAt), asc(dailyPosts.contributionId))
       .limit(limits.pageSize);
     if (walked.length === 0) return { copyOf: null };
-    // Of those, the ones long enough to be this post's original, then the ones that earned (the
-    // latest revision that counts toward the week, by reward_decisions_contribution_revision),
-    // then their texts by primary key. Posts admitted before this week opened belong to weeks
-    // that closed by then.
+    // Of those, the ones long enough to be this post's original; of those, the ones that earned
+    // and their texts, one index probe each (a lateral lookup per post, which the planner cannot
+    // turn into a scan of either table): the latest revision that counts toward its week, from
+    // reward_decisions_allocation_revision, and the text by primary key. Posts admitted before
+    // this week opened belong to weeks that closed by then.
     const sized = walked
       .filter((w) => w.copyLength >= lowest && w.copyLength <= highest)
       .map((w) => w.contributionId);
-    const earned = new Set(
+    const textOf = new Map(
       sized.length === 0
         ? []
-        : (
-            await tx
-              .selectDistinctOn([rewardDecisions.contributionId], {
-                contributionId: rewardDecisions.contributionId,
-                pointUnits: rewardDecisions.pointUnits,
-              })
-              .from(rewardDecisions)
-              .where(
-                and(
-                  inArray(rewardDecisions.contributionId, sized),
-                  eq(rewardDecisions.affectsAllocation, true),
-                ),
-              )
-              .orderBy(asc(rewardDecisions.contributionId), desc(rewardDecisions.revision))
-          )
-            .filter((d) => d.pointUnits > 0n)
-            .map((d) => d.contributionId),
-    );
-    const textOf = new Map(
-      earned.size === 0
-        ? []
-        : (
-            await tx
-              .select({ id: contributions.id, text: contributions.text })
-              .from(contributions)
-              .where(inArray(contributions.id, [...earned]))
+        : rowsOf<{ id: string; text: string }>(
+            await tx.execute(sql`
+              select w.id, x.text
+              from unnest(array[${sql.join(
+                sized.map((id) => sql`${id}::uuid`),
+                sql`, `,
+              )}]) as w(id)
+              cross join lateral (
+                select d.point_units from ${rewardDecisions} d
+                where d.contribution_id = w.id and d.affects_allocation
+                order by d.revision desc
+                limit 1
+              ) p
+              cross join lateral (
+                select c.text from ${contributions} c where c.id = w.id limit 1
+              ) x
+              where p.point_units > 0`),
           ).map((c) => [c.id, c.text]),
     );
     for (const { contributionId } of walked) {
@@ -156,8 +152,10 @@ export interface CopyCheckDeps extends RewardDeps {
   pagesPerJob?: number;
   // pg-boss's signal: a job past its expiry stops between pages and its transaction rolls back.
   signal?: AbortSignal | undefined;
-  // How long one run may take before it commits (RUN_DEADLINE_MS); a slower run rolls back.
-  deadlineMs?: number;
+  // Settles this run's queue claim in its transaction, last (jobs/claim.ts settleClaimIn): true
+  // when the run still held it, and the job's completion then commits with the writes. False when
+  // the claim went away (expiry, a newer attempt): the run throws and writes nothing.
+  settleClaim: (tx: Db) => Promise<boolean>;
   // Both insert in this job's transaction (jobs/reward-send.ts sendEvaluationIn, sendCopyCheckIn).
   sendEvaluationIn: (
     tx: Db,
@@ -168,10 +166,6 @@ export interface CopyCheckDeps extends RewardDeps {
 }
 
 export type CopyCheckResult = "stored" | "continued" | "skipped";
-
-// A run commits only within this long of its start, well inside the queue's 120-second expiry
-// (jobs/queue.ts), so a run pg-boss has given up on never commits: the retry redoes the part.
-const RUN_DEADLINE_MS = 90_000;
 
 // The copy-check job (queued in the admission's transaction, and again by the recovery sweep),
 // outside the community lock and apart from scoring: a daily post is never scored without its
@@ -185,6 +179,8 @@ const RUN_DEADLINE_MS = 90_000;
 //   instead then. Duplicate evaluations are harmless: the dispatch rows make them idempotent;
 // - more to read: the progress is stored and the next job queued, together. A null from the
 //   queue means one is already waiting for this post, and it resumes from the stored progress.
+// Either way the job's own completion is the transaction's last write (deps.settleClaim), so a
+// run pg-boss has given up on, or whose job another attempt now holds, commits nothing.
 // A post whose week has closed can no longer be scored, so nothing is read for it. Only Organic's
 // daily posts are ever queued here, so other work never needs migration 0024.
 export async function runCopyCheck(
@@ -192,12 +188,11 @@ export async function runCopyCheck(
   job: CopyCheckJob,
   deps: CopyCheckDeps,
 ): Promise<CopyCheckResult> {
-  const started = Date.now();
-  // Last, before the commit: a run past its deadline or its job's expiry writes nothing.
-  const inTime = () => {
+  // Last in each writing transaction: the writes commit only with this run's claim on its job.
+  const settle = async (tx: Db) => {
     deps.signal?.throwIfAborted();
-    if (Date.now() - started > (deps.deadlineMs ?? RUN_DEADLINE_MS)) {
-      throw new Error("copy-check: the run passed its deadline");
+    if (!(await deps.settleClaim(tx))) {
+      throw new Error("copy-check: this run no longer holds its job, so it writes nothing");
     }
   };
   return db.transaction(async (tx) => {
@@ -265,15 +260,15 @@ export async function runCopyCheck(
         signal: deps.signal,
       },
     );
-    // A run past its expiry writes nothing: the retry resumes from the stored progress.
-    inTime();
+    // A run past its expiry stops here: the retry resumes from the stored progress.
+    deps.signal?.throwIfAborted();
     if ("scannedTo" in scan) {
       await tx
         .update(dailyPosts)
         .set({ earlierCopyScannedTo: scan.scannedTo })
         .where(eq(dailyPosts.id, row.id));
       await deps.sendCopyCheckIn(tx, job, copyCheckPriority(scoreAfter, now));
-      inTime();
+      await settle(tx);
       return "continued";
     }
     await tx
@@ -310,7 +305,7 @@ export async function runCopyCheck(
       );
       if (!queued) throw new Error("copy-check: the queue took no evaluation job");
     }
-    inTime();
+    await settle(tx);
     return "stored";
   });
 }

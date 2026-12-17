@@ -2,6 +2,7 @@ import type { Db } from "@hyphae/db";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import type { CopyCheckJob } from "../rewards/copy.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
+import { type JobClaim, settleClaimIn } from "./claim.js";
 import { boss, QUEUES } from "./queue.js";
 
 // The reward job senders, apart from the runner (reward-jobs.ts) so the bot's /submit and /effort
@@ -36,27 +37,33 @@ export const sendEvaluationAt = (job: RewardEvaluationJob, startAfter: Date) =>
 export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: Date) =>
   boss.send(QUEUES.rewardEvaluation, job, { startAfter, db: submissionQueueDb(tx) });
 
-// A daily post's copy check, at most one waiting per post (queue.ts; a duplicate answers null):
-// inserted in the admission's transaction like its evaluation, by a run that hands on the rest of
-// its scan in that run's transaction, and by the recovery sweep. A post due to be scored has
-// priority 1 (rewards/copy.ts copyCheckPriority).
-export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
-  boss.send(QUEUES.dailyPostCopy, job, {
-    singletonKey: job.contributionId,
+// A daily post's copy check, at most one waiting per post (queue.ts; a duplicate insert answers
+// null): inserted in the admission's transaction like its evaluation, by a run that hands on the
+// rest of its scan in that run's transaction, and by the recovery sweep. A post due to be scored
+// has priority 1 (rewards/daily-posts.ts copyCheckPriority): its send also raises every waiting
+// (created or retry) job of the post to 1 in place, whoever queued it. A priority is never
+// lowered, so a sender that read the clock before the post fell due leaves its jobs as they are.
+async function queueCopyCheck(
+  job: CopyCheckJob,
+  priority: number,
+  db?: ReturnType<typeof submissionQueueDb>,
+): Promise<string | null> {
+  const options = { singletonKey: job.contributionId, ...(db && { db }) };
+  if (priority <= 0) return boss.send(QUEUES.dailyPostCopy, job, options);
+  const queued = await boss.upsert(QUEUES.dailyPostCopy, job, {
+    ...options,
     priority,
-    db: submissionQueueDb(tx),
+    match: "all",
   });
-// The sweep's re-send inserts the job when none waits. For a post already due it also raises
-// every waiting (created or retry) job of the post to priority 1 in place; a priority is never
-// lowered, so a sweep that read the clock before a post fell due leaves its jobs as they are.
-export const sendCopyCheck = (job: CopyCheckJob, priority: number) =>
-  priority > 0
-    ? boss.upsert(QUEUES.dailyPostCopy, job, {
-        singletonKey: job.contributionId,
-        priority,
-        match: "all",
-      })
-    : boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId });
+  return queued.jobs[0] ?? null;
+}
+export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
+  queueCopyCheck(job, priority, submissionQueueDb(tx));
+export const sendCopyCheck = (job: CopyCheckJob, priority: number) => queueCopyCheck(job, priority);
+
+// A copy-check run's claim on its job, settled in the run's transaction (claim.ts).
+export const settleCopyCheckIn = (tx: Db, claim: JobClaim) =>
+  settleClaimIn(boss, QUEUES.dailyPostCopy, tx, claim);
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

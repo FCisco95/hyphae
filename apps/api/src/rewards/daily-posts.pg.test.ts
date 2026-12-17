@@ -9,6 +9,7 @@ import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
+import { type JobClaim, settleClaimIn } from "../jobs/claim.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
 import { runCopyCheck } from "./copy.js";
@@ -246,13 +247,13 @@ describe("a daily post's copy-check job", () => {
   afterAll(async () => {
     await boss.stop({ graceful: false });
   });
-  // As jobs/reward-send.ts sends it.
-  const inTx: QueueCopyCheckIn = (tx, job, priority) =>
-    boss.send(queue, job, {
-      singletonKey: job.contributionId,
-      priority,
-      db: submissionQueueDb(tx),
-    });
+  // As jobs/reward-send.ts sends it: a post due to be scored raises any waiting job of the post.
+  const inTx: QueueCopyCheckIn = async (tx, job, priority) => {
+    const options = { singletonKey: job.contributionId, db: submissionQueueDb(tx) };
+    if (priority <= 0) return boss.send(queue, job, options);
+    const queued = await boss.upsert(queue, job, { ...options, priority, match: "all" });
+    return queued.jobs[0] ?? null;
+  };
 
   it("is queued once in the admission's transaction; a running part can queue the next", async () => {
     const c = await community();
@@ -322,6 +323,57 @@ describe("a daily post's copy-check job", () => {
     ]);
   });
 
+  it("commits a run's writes only with its own claim on the job (jobs/claim.ts)", async () => {
+    const own = `${queue}-claim`;
+    await boss.createQueue(own, {
+      policy: "stately",
+      retryLimit: 5,
+      retryDelay: 0,
+      expireInSeconds: 120,
+    });
+    // A run's transaction: a write of its own, then its claim settled last, as runCopyCheck does.
+    const marks: string[] = [];
+    const run = (claim: JobClaim, mark: string) =>
+      a.transaction(async (tx) => {
+        await tx.execute(sql`select 1`);
+        if (!(await settleClaimIn(boss, own, tx, claim))) throw new Error("claim lost");
+        marks.push(mark);
+      });
+    const stateOf = async (id: string) => (await boss.getJobById(own, id))?.state;
+
+    const job = { communityId: randomUUID(), contributionId: randomUUID() };
+    await boss.send(own, job, { singletonKey: job.contributionId });
+    const [first] = await boss.fetch<typeof job>(own, { includeMetadata: true });
+    if (!first) throw new Error("no job");
+    // The attempt's claim goes away (failed, as pg-boss's expiry does) and a newer attempt of the
+    // same job is fetched.
+    await boss.fail(own, first.id);
+    const [second] = await boss.fetch<typeof job>(own, { includeMetadata: true });
+    expect(second?.id).toBe(first.id);
+    expect(second?.retryCount).toBe(first.retryCount + 1);
+    // The old attempt cannot settle the newer one's claim: it rolls back, the job stays active.
+    await expect(run({ id: first.id, retryCount: first.retryCount }, "old")).rejects.toThrow(
+      "claim lost",
+    );
+    expect(await stateOf(first.id)).toBe("active");
+    // The newer attempt settles it: the job is completed with its transaction.
+    await run({ id: first.id, retryCount: second?.retryCount as number }, "new");
+    expect(await stateOf(first.id)).toBe("completed");
+    expect(marks).toEqual(["new"]);
+
+    // A claim that went away with no newer attempt yet: nothing active to settle.
+    const other = { communityId: randomUUID(), contributionId: randomUUID() };
+    await boss.send(own, other, { singletonKey: other.contributionId });
+    const [third] = await boss.fetch<typeof other>(own, { includeMetadata: true });
+    if (!third) throw new Error("no job");
+    await boss.fail(own, third.id);
+    await expect(run({ id: third.id, retryCount: third.retryCount }, "lost")).rejects.toThrow(
+      "claim lost",
+    );
+    expect(await stateOf(third.id)).toBe("retry");
+    expect(marks).toEqual(["new"]);
+  });
+
   it("leaves neither post nor job when the copy-check insert takes none", async () => {
     const c = await community();
     const req = request();
@@ -338,6 +390,7 @@ describe("the cross-week copy answer", () => {
   const fakes = {
     sendEvaluationIn: async () => "evaluation",
     sendCopyCheckIn: async () => "copy",
+    settleClaim: async () => true,
   };
 
   it("is decided by one run at a time: a second run waits, then finds it stored", async () => {

@@ -143,6 +143,8 @@ async function lane(payload = dailyPayload) {
       handedOn.push({ job, priority });
       return `copy-${handedOn.length}`;
     },
+    // Every run here still holds its job (jobs/claim.ts is tested on real pg-boss).
+    settleClaim: async () => true,
     ...extra,
   });
   // The copy-check job and every part it hands on, run as the worker would.
@@ -756,6 +758,70 @@ describe("scoring a daily post", () => {
     expect(byId.get(first.body.contribution_id)).toMatchObject({ copyOf: null });
   });
 
+  // The earlier post's latest revision that counted toward its week decides: a correction inside
+  // that week can take its points away, one after the close cannot.
+  it("reads an earlier post's latest revision that counted toward its week", async () => {
+    const s = await lane();
+    const texts = [
+      "Day 4 on $MYCEL: wrote a short guide to the vote page and pinned it for new members.",
+      "Day 5 on $MYCEL: checked every link in the launch thread and reported two dead ones.",
+    ] as const;
+    const week1: string[] = [];
+    for (const [i, text] of texts.entries()) {
+      const r = admitted(await s.admit(request((i + 1) * HOUR, { text }), (i + 1) * HOUR + MIN));
+      await s.evaluate(r.body.contribution_id, (i + 1) * HOUR + MIN + DAY, model(80));
+      week1.push(r.body.contribution_id);
+    }
+    const zero = async (contributionId: string, atMs: number) => {
+      const r = await appendCorrection(
+        t.db,
+        {
+          communityId: s.community.id,
+          contributionId,
+          expectedRevision: 1,
+          changes: { rawQuality: 0 },
+          reason: "Not the member's own work.",
+          evidenceRefs: [`contribution:${contributionId}`],
+          actor: "operator",
+          idempotencyKey: randomUUID(),
+        },
+        { clock: clockAt(atMs) },
+      );
+      if (r.status !== "appended") throw new Error(r.status);
+      expect(r.decision.pointUnits).toBe(0n);
+      return r.decision.affectsAllocation;
+    };
+    // The first loses its points inside week 1; the second only after week 1 closed.
+    expect(await zero(week1[0] as string, 3 * DAY)).toBe(true);
+    const [epoch1] = await t.db
+      .select({ id: rewardIntakes.epochId })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, week1[0] as string));
+    await closeEpoch(
+      t.db,
+      { communityId: s.community.id, epochId: epoch1?.id as string },
+      { clock: clockAt(WEEK) },
+    );
+    expect(await zero(week1[1] as string, WEEK + MIN)).toBe(false);
+
+    const copies = [];
+    for (const [i, text] of texts.entries()) {
+      const at = WEEK + (i + 1) * HOUR;
+      const r = admitted(await s.admit(request(at, { text }), at + MIN, { check: false }));
+      expect(await s.copyCheck(r.body.contribution_id, at + 2 * MIN)).toEqual(["stored"]);
+      copies.push(r.body.contribution_id);
+    }
+    const copyOf = async (contributionId: string) =>
+      (
+        await t.db
+          .select({ copyOf: dailyPosts.earlierCopyOf })
+          .from(dailyPosts)
+          .where(eq(dailyPosts.contributionId, contributionId))
+      )[0]?.copyOf;
+    expect(await copyOf(copies[0] as string)).toBeNull();
+    expect(await copyOf(copies[1] as string)).toBe(week1[1]);
+  });
+
   it("zeroes long near-copies past the core's 2,000-character edit limit, in a week and across weeks", async () => {
     const s = await lane();
     const body = "abcdefghijklmnopqrstuvwxyz".repeat(120).slice(0, 3_000);
@@ -873,6 +939,22 @@ describe("scoring a daily post", () => {
         { check: false },
       ),
     );
+    // A part whose job claim went away stores no progress: the next attempt walks the same posts.
+    const scannedTo = async () =>
+      (
+        await t.db
+          .select({ to: dailyPosts.earlierCopyScannedTo })
+          .from(dailyPosts)
+          .where(eq(dailyPosts.contributionId, post.body.contribution_id))
+      )[0]?.to;
+    await expect(
+      s.copyCheck(post.body.contribution_id, WEEK + HOUR + 2 * MIN, {
+        pageSize: 1,
+        pagesPerJob: 2,
+        settleClaim: async () => false,
+      }),
+    ).rejects.toThrow(/no longer holds its job/);
+    expect(await scannedTo()).toBeNull();
     // Two posts a part: the first part walks two and hands on, the second walks the last and
     // finds the end.
     expect(
@@ -907,9 +989,23 @@ describe("scoring a daily post", () => {
     // A job past its expiry stops before reading and leaves nothing behind.
     await expect(s.copyCheck(id, 2 * HOUR, { signal: AbortSignal.abort() })).rejects.toThrow();
     expect(await checked()).toBeNull();
-    // So does a run past its own deadline, even when nothing aborted it: it never commits late.
-    await expect(s.copyCheck(id, 2 * HOUR, { deadlineMs: -1 })).rejects.toThrow(/deadline/);
+    // So does a run whose job claim went away (expired, or held by a newer attempt), even when
+    // nothing aborted it: its writes never commit beside a job that runs again.
+    const settled: unknown[] = [];
+    await expect(
+      s.copyCheck(id, 2 * HOUR, {
+        settleClaim: async (tx) => {
+          settled.push(tx);
+          return false;
+        },
+      }),
+    ).rejects.toThrow(/no longer holds its job/);
+    expect(settled).toHaveLength(1);
     expect(await checked()).toBeNull();
+    // That run had queued its evaluation (this fake queue records it outside the transaction);
+    // the real insert rolled back with the rest.
+    expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);
+    s.sent.length = 0;
     expect(await s.copyCheck(id, 2 * HOUR)).toEqual(["stored"]);
     expect(await checked()).toBeInstanceOf(Date);
     expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);

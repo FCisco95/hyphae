@@ -1,5 +1,5 @@
 {
-  "id": "93da6076-2402-4eaa-8fe4-78401a92ef38",
+  "id": "0f65db79-c072-4f26-aed0-883f75b73853",
   "prevId": "d1a83e53-a540-496a-a5f4-f2eecc1d4093",
   "version": "7",
   "dialect": "postgresql",
@@ -4152,6 +4152,28 @@
             }
           ],
           "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "reward_decisions_allocation_revision": {
+          "name": "reward_decisions_allocation_revision",
+          "columns": [
+            {
+              "expression": "contribution_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "revision",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"reward_decisions\".\"affects_allocation\"",
           "concurrently": false,
           "method": "btree",
           "with": {}

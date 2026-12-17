@@ -865,6 +865,11 @@ export const rewardDecisions = pgTable(
   },
   (t) => [
     uniqueIndex("reward_decisions_contribution_revision").on(t.contributionId, t.revision),
+    // A post's latest revision that counts toward its week in one probe: the daily-post copy check
+    // reads it for each earlier post it walks (apps/api rewards/copy.ts scanEarlier).
+    index("reward_decisions_allocation_revision")
+      .on(t.contributionId, t.revision)
+      .where(sql`${t.affectsAllocation}`),
     uniqueIndex("reward_decisions_predecessor").on(t.predecessorId),
     uniqueIndex("reward_decisions_community_idempotency")
       .on(t.communityId, t.idempotencyKey)
