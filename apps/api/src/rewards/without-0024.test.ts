@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
-import type { Prompt } from "@hyphae/core";
+import { type Prompt, RubricSchema } from "@hyphae/core";
 import { type Db, schema, tasks } from "@hyphae/db";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
@@ -20,6 +20,7 @@ import { readRaids } from "../http/read-raids.js";
 import { loadScoreTarget } from "../jobs/score-route.js";
 import { ensureMember } from "../member-journey/ensure-member.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
+import { buildRewardConfigPayload } from "./config.js";
 import { effectiveResults } from "./effective.js";
 import { runEvaluation } from "./evaluation.js";
 import { strandedWork } from "./recovery.js";
@@ -130,5 +131,30 @@ describe("an image running before migration 0024", () => {
       telegramUsername: null,
     });
     expect(again.id).toBe(lane.member.id);
+  });
+
+  it("scores Telegram work under a pinned MYCEL 1.4.0 without reading the daily-post tables", async () => {
+    // The documented order activates 1.4.0 only after 0024; this is the order going wrong.
+    const daily = RubricSchema.parse(
+      JSON.parse(
+        readFileSync(new URL("../../../../docs/rubrics/mycel-1.4.0.json", import.meta.url), "utf8"),
+      ),
+    );
+    const lane = await seedRewardLane(db, buildRewardConfigPayload(daily, { copy: true }));
+    const intake = await lane.admitOne();
+    const result = await runEvaluation(
+      db,
+      { communityId: lane.community.id, target: { contributionId: intake.contributionId } },
+      {
+        model: "test:fake",
+        call: async () => ({ output: quality, latencyMs: 1, costMicroUsd: 1 }),
+        horizonMs: 300_000,
+        clock: later(2 * 60_000),
+      },
+    );
+    expect(result).toMatchObject({ status: "completed", decision: { multiplierBps: 10_000 } });
+    expect(result.status === "completed" && result.decision.explanation).toBe(
+      "Specific to the post and adds a checked result.",
+    );
   });
 });

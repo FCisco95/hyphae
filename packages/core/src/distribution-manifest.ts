@@ -1,6 +1,7 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { getAddressEncoder } from "@solana/kit";
 import {
+  configHash,
   type DistributionAuditManifest,
   distributionAuditHash,
   type EpochAuditManifest,
@@ -17,6 +18,7 @@ import {
   type PendingEpoch,
 } from "./distribution.js";
 import { buildTree, getProof, leafHash } from "./merkle.js";
+import { RubricSchema } from "./rubric.js";
 
 // From a distribution (distribution.ts) and each pending epoch's evidence to what publish_epoch
 // commits: the B10 member manifests, one leaf per wallet under the distribution's index, the root
@@ -34,8 +36,26 @@ export interface DistributionEpochEvidence {
   volumeLamports: bigint | null;
   rulesTestId: string;
   hold: EpochAuditManifest["settlement"]["hold"];
-  // The epoch's pinned rubric's per-member cap, committed by configHash; absent, P10's cap.
-  memberCapBps?: bigint;
+  // The epoch's pinned reward configuration payload, which configHash commits. Its rubric's
+  // per-member cap (MYCEL 1.4.0; absent, P10's cap) is read from it, never taken on the
+  // caller's word.
+  config: unknown;
+}
+
+// The cap the epoch's committed configuration pins, after checking the payload is the one its
+// manifests commit.
+function memberCapOf(e: DistributionEpochEvidence): bigint | undefined {
+  if (configHash(e.config) !== e.configHash) {
+    throw new Error(
+      `distribution: epoch ${e.epoch.index}'s configuration is not the one its config hash commits`,
+    );
+  }
+  const rubric = RubricSchema.safeParse((e.config as { rubric?: unknown } | null)?.rubric);
+  if (!rubric.success) {
+    throw new Error(`distribution: epoch ${e.epoch.index}'s configuration has no valid rubric`);
+  }
+  const cap = rubric.data.memberCapBps;
+  return cap === undefined ? undefined : BigInt(cap);
 }
 
 export interface DistributionLeaf {
@@ -103,21 +123,25 @@ export function assembleDistribution(input: {
       }
     }
   }
-  // The one authoritative input: the B7 verdicts, points and wallets, with the recorded accruals.
-  const pending: PendingEpoch[] = input.epochs.map((e, i) => ({
-    index: BigInt(e.epoch.index),
-    accrualLamports: (given.epochs[i] as Distribution["epochs"][number]).accrualLamports,
-    volumeLamports: e.volumeLamports,
-    members: [...e.members]
-      .sort((a, b) => byKey(a.member_id, b.member_id))
-      .map((m) => ({
-        memberId: m.member_id,
-        pointUnits: BigInt(m.point_units),
-        payable: m.settlement.status === "payable",
-        wallet: m.wallet,
-      })),
-    ...(e.memberCapBps !== undefined && { memberCapBps: e.memberCapBps }),
-  }));
+  // The one authoritative input: the B7 verdicts, points and wallets, with the recorded accruals
+  // and each epoch's committed cap.
+  const pending: PendingEpoch[] = input.epochs.map((e, i) => {
+    const memberCapBps = memberCapOf(e);
+    return {
+      index: BigInt(e.epoch.index),
+      accrualLamports: (given.epochs[i] as Distribution["epochs"][number]).accrualLamports,
+      volumeLamports: e.volumeLamports,
+      members: [...e.members]
+        .sort((a, b) => byKey(a.member_id, b.member_id))
+        .map((m) => ({
+          memberId: m.member_id,
+          pointUnits: BigInt(m.point_units),
+          payable: m.settlement.status === "payable",
+          wallet: m.wallet,
+        })),
+      ...(memberCapBps !== undefined && { memberCapBps }),
+    };
+  });
   const d = buildDistribution(pending);
   if (fingerprint(d) !== fingerprint(given)) {
     throw new Error("distribution: the distribution does not follow from its evidence");

@@ -1,5 +1,6 @@
 // Namespace imports let consumer browser bundles discard unused Zod exports.
 import * as z from "zod";
+import { CAPTURE_SOURCES } from "./capture.js";
 import { POINT_UNITS_PER_POINT } from "./reward-points.js";
 
 const DECIMALS = POINT_UNITS_PER_POINT.toString().length - 1;
@@ -458,7 +459,7 @@ function readApiSchemas(strict: boolean) {
       community: obj({ mint: z.string().min(1) }),
       text: z.string(),
       capture: obj({
-        source: z.enum(["x_oembed", "telegram_text"]),
+        source: z.enum(CAPTURE_SOURCES),
         captured_at: iso,
         limitations: z.array(z.string()),
       }),

@@ -55,6 +55,20 @@ describe("the daily-post request", () => {
     );
   });
 
+  it("takes instants to the millisecond at most: Hyphae stores milliseconds", () => {
+    const at = (measured_at: string) =>
+      ReachSnapshotSchema.safeParse({ ...EXAMPLE_REQUEST.reach, measured_at }).success;
+    expect(at("2026-12-17T09:30:50Z")).toBe(true);
+    expect(at("2026-12-17T09:30:50.123Z")).toBe(true);
+    expect(at("2026-12-17T10:30:50.1+01:00")).toBe(true);
+    expect(at("2026-12-17T09:30:50.1231Z")).toBe(false);
+    expect(at("2026-12-17T09:30:50.123900+00:00")).toBe(false);
+    const posted = (posted_at: string) =>
+      DailyPostRequestSchema.safeParse({ ...EXAMPLE_REQUEST, posted_at }).success;
+    expect(posted("2026-12-17T09:30:00.000Z")).toBe(true);
+    expect(posted("2026-12-17T09:30:00.000001Z")).toBe(false);
+  });
+
   it("refuses a negative or fractional count", () => {
     for (const impressions of [-1, 1.5, 1e13]) {
       expect(ReachSnapshotSchema.safeParse({ ...EXAMPLE_REQUEST.reach, impressions }).success).toBe(

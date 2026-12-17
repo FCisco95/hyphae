@@ -5,11 +5,13 @@ import { canonicalJson, RubricSchema } from "@hyphae/core";
 import { communities, createDb, dailyPosts, organicMembers, tasks } from "@hyphae/db";
 import { and, eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
+import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
+import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
-import { admitDailyPost } from "./daily-posts.js";
+import { admitDailyPost, type QueueEvaluationIn } from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
 if (!url) throw new Error("Use disposable test:pg runner");
@@ -76,12 +78,18 @@ function request(over: Partial<DailyPostRequest> = {}): DailyPostRequest {
   };
 }
 
-const send = (db: typeof a, communityId: string, req: DailyPostRequest) =>
+const send = (
+  db: typeof a,
+  communityId: string,
+  req: DailyPostRequest,
+  queue?: QueueEvaluationIn,
+) =>
   admitDailyPost(db, {
     communityId,
     keyId: "organic-test",
     request: req,
     requestHash: sha256Hex(canonicalJson(req)),
+    ...(queue && { queue }),
   });
 
 describe("daily posts on real Postgres, two connections at once", () => {
@@ -133,5 +141,59 @@ describe("daily posts on real Postgres, two connections at once", () => {
     if (x.status !== 201 || y.status !== 201) throw new Error("not admitted");
     expect(x.body).toEqual(y.body);
     expect([x.intake === null, y.intake === null].sort()).toEqual([false, true]);
+  });
+});
+
+describe("a daily post and its evaluation job commit together", () => {
+  const schema = `daily_queue_${randomUUID().slice(0, 8)}`;
+  const queue = "reward-evaluation";
+  let boss: PgBoss;
+  beforeAll(async () => {
+    boss = new PgBoss({ connectionString: url, schema });
+    boss.on("error", () => {});
+    await boss.start();
+    await boss.createQueue(queue);
+  });
+  afterAll(async () => {
+    await boss.stop({ graceful: false });
+  });
+  const jobsFor = async (contributionId: string) =>
+    (await boss.findJobs(queue, { data: { target: { contributionId } } })) as {
+      data: unknown;
+      startAfter: Date;
+    }[];
+  const inTx: QueueEvaluationIn = (tx, job, startAfter) =>
+    boss.send(queue, job, { startAfter, db: submissionQueueDb(tx) });
+
+  it("queues the evaluation in the admission's transaction, after the reach window", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request(), inTx);
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const jobs = await jobsFor(r.body.contribution_id);
+    expect(jobs.map((j) => j.data)).toEqual([
+      { communityId: c.id, target: { contributionId: r.body.contribution_id } },
+    ]);
+    const wait = (jobs[0]?.startAfter.getTime() ?? 0) - Date.now();
+    expect(wait).toBeGreaterThan(23 * HOUR);
+    expect(wait).toBeLessThan(25 * HOUR);
+  });
+
+  it("leaves neither post nor job when anything after the insert fails", async () => {
+    const c = await community();
+    const req = request();
+    let sent: string | null = null;
+    const failing: QueueEvaluationIn = async (tx, job, startAfter) => {
+      sent = await boss.send(queue, job, { startAfter, db: submissionQueueDb(tx) });
+      throw new Error("after the insert");
+    };
+    await expect(send(a, c.id, req, failing)).rejects.toThrow("after the insert");
+    expect(sent).not.toBeNull();
+    expect(await boss.getJobById(queue, sent as unknown as string)).toBeNull();
+    const rows = await a.select().from(dailyPosts).where(eq(dailyPosts.communityId, c.id));
+    expect(rows).toEqual([]);
+    // The retry is admitted and queued.
+    const retry = await send(a, c.id, req, inTx);
+    if (retry.status !== 201) throw new Error(JSON.stringify(retry));
+    expect(await jobsFor(retry.body.contribution_id)).toHaveLength(1);
   });
 });

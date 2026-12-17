@@ -6,9 +6,8 @@ import {
   admitDailyPost,
   communityByMint,
   dailyPostStatus,
+  type QueueEvaluationIn,
 } from "../rewards/daily-posts.js";
-import type { EvaluationTarget } from "../rewards/evaluation.js";
-import { scoreAfterOf } from "../rewards/intake.js";
 import type {
   DailyPostAccepted,
   DailyPostError,
@@ -41,11 +40,8 @@ export interface DailyPostService {
 }
 
 export interface DailyPostServiceDeps extends RewardDeps {
-  // Queues the post's evaluation to start after the given seconds (reward-send.ts sendEvaluation).
-  queue(
-    job: { communityId: string; target: EvaluationTarget },
-    startAfter: number,
-  ): Promise<unknown>;
+  // Queues the post's evaluation in the admission's transaction (reward-send.ts sendEvaluationIn).
+  queue: QueueEvaluationIn;
 }
 
 export function dailyPostService(db: Db, deps: DailyPostServiceDeps): DailyPostService {
@@ -60,30 +56,13 @@ export function dailyPostService(db: Db, deps: DailyPostServiceDeps): DailyPostS
           keyId,
           request,
           requestHash: sha256Hex(canonicalJson(request)),
+          // A failed queue insert throws and rolls the admission back: the route answers 503
+          // unavailable and Organic's retry is admitted afresh.
+          queue: deps.queue,
         },
         deps,
       );
       if (result.status !== 201) return result;
-      const { intake } = result;
-      if (intake) {
-        const after = scoreAfterOf(intake.capture) ?? intake.acceptedAt;
-        const seconds = Math.max(
-          0,
-          Math.ceil((after.getTime() - intake.acceptedAt.getTime()) / 1000),
-        );
-        // Admitted is admitted: a lost queue insert is re-sent by the recovery sweep once the
-        // reach window has passed (rewards/recovery.ts).
-        await deps
-          .queue(
-            { communityId: community.id, target: { contributionId: intake.contributionId } },
-            seconds,
-          )
-          .catch((e: unknown) =>
-            console.error(
-              JSON.stringify({ integration: "daily_post_queue_failed", error: (e as Error).name }),
-            ),
-          );
-      }
       return { status: 201, body: result.body };
     },
     async reach(mint, contributionId, snapshot) {

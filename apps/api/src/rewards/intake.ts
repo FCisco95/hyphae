@@ -1,4 +1,4 @@
-import { sha256Hex } from "@hyphae/core";
+import { type CaptureSource, sha256Hex } from "@hyphae/core";
 import { contributions, type Db, members, rewardIntakes, tasks } from "@hyphae/db";
 import { and, eq, isNull } from "drizzle-orm";
 import { captureLimitations, type XPost } from "../x/oembed.js";
@@ -15,7 +15,7 @@ export type RewardIntake = typeof rewardIntakes.$inferSelect;
 
 export interface Capture {
   // organic_x_api: a daily post Organic read from X's API and forwarded, signed.
-  source: "x_oembed" | "telegram_text" | "organic_x_api";
+  source: CaptureSource;
   capturedAt: string;
   limitations: string[];
   // A daily post is not scored before this instant (ISO), so its reach can count. Absent on every

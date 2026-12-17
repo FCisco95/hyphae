@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { canonicalJson, type Prompt, RubricSchema } from "@hyphae/core";
+import { canonicalJson, type Prompt, ReadApiV1, RubricSchema } from "@hyphae/core";
 import {
   contributions,
   dailyPostReach,
@@ -13,12 +13,15 @@ import {
 } from "@hyphae/db";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readContribution } from "../http/read-service.js";
 import {
   type DailyPostRequest,
   DailyPostStatusSchema,
 } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
+import { epochCommitments } from "../payout/commitments.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
+import { closeEpoch } from "./close.js";
 import { buildRewardConfigPayload, type Clock, setRewardIntakePaused } from "./config.js";
 import {
   addDailyPostReach,
@@ -406,6 +409,31 @@ describe("admitDailyPost", () => {
     );
   });
 
+  it("refuses an X post the legacy Telegram lane already took, before the first week", async () => {
+    const s = await lane();
+    const req = request(HOUR);
+    const other = request(HOUR);
+    // The legacy lane stores a contribution with no reward intake (member-journey/submissions.ts).
+    const legacy = (url: string) =>
+      t.db.insert(contributions).values({
+        communityId: s.community.id,
+        memberId: s.member.id,
+        kind: "quote",
+        url,
+        text: "quoted before the reward weeks began",
+        telegramMessageId: 5,
+        submittedAt: T0,
+      });
+    await legacy(`https://x.com/someone_else/status/${req.x_post_id}`);
+    // Another post whose id merely starts with this one's id is not the same post.
+    await legacy(`https://x.com/a/status/${other.x_post_id}9`);
+    expect(await s.admit(req, 2 * HOUR)).toEqual({ status: 409, error: "duplicate_post" });
+    expect(
+      await t.db.select().from(dailyPosts).where(eq(dailyPosts.xPostId, req.x_post_id)),
+    ).toEqual([]);
+    expect((await s.admit(other, 2 * HOUR)).status).toBe(201);
+  });
+
   it("uses one open task per UTC day, created by that day's first post", async () => {
     const s = await lane();
     const a = admitted(await s.admit(request(HOUR), 2 * HOUR));
@@ -489,6 +517,49 @@ describe("scoring a daily post", () => {
     });
   });
 
+  it("commits its evidence and serves its public contribution page (Organic's capture source)", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    await s.evaluate(id, HOUR + MIN + DAY, model(80));
+    const [intake] = await t.db
+      .select({ epochId: rewardIntakes.epochId })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, id));
+    const committed = await epochCommitments(t.db, intake?.epochId as string);
+    expect(committed.evidence.get(id)?.payload.capture.source).toBe("organic_x_api");
+    const page = await readContribution(t.db, id, new Date(T0.getTime() + 2 * DAY));
+    expect(ReadApiV1.contribution.parse(page)).toEqual(page);
+    expect(page?.capture.source).toBe("organic_x_api");
+  });
+
+  it("counts only views measured in the post's first day, whenever it was admitted", async () => {
+    const s = await lane();
+    // Posted at hour 1, admitted at hour 21: scored a day later, at hour 45.
+    const late = admitted(await s.admit(request(HOUR), 21 * HOUR));
+    const id = late.body.contribution_id;
+    expect((await s.reach(id, 22 * HOUR, 900, 10 * HOUR)).status).toBe(200);
+    expect((await s.reach(id, 31 * HOUR, 50_000, 31 * HOUR)).status).toBe(200);
+    await s.evaluate(id, 46 * HOUR, model(80));
+    const view = await s.status(id, 47 * HOUR);
+    expect(view?.score).toMatchObject({
+      reach: { impressions: 900, measured_at: usOf(new Date(T0.getTime() + 10 * HOUR)) },
+      reach_bps: 20_000,
+    });
+    // The later count is still shown as the newest snapshot.
+    expect(view?.reach).toMatchObject({ impressions: 50_000 });
+
+    const only = admitted(await s.admit(request(2 * HOUR), 22 * HOUR));
+    expect((await s.reach(only.body.contribution_id, 30 * HOUR, 50_000, 27 * HOUR)).status).toBe(
+      200,
+    );
+    await s.evaluate(only.body.contribution_id, 47 * HOUR, model(80));
+    expect((await s.status(only.body.contribution_id, 48 * HOUR))?.score).toMatchObject({
+      reach: null,
+      reach_bps: 10_000,
+    });
+  });
+
   it("gives no bonus and no penalty without a snapshot", async () => {
     const s = await lane();
     const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
@@ -522,6 +593,53 @@ describe("scoring a daily post", () => {
     const copied = await s.status(copy.body.contribution_id, 2 * DAY);
     expect(copied?.score).toMatchObject({ points: "0", flags: expect.arrayContaining(["spam"]) });
     expect(copied?.score?.explanation).toMatch(/^Correction: Copy:/);
+  });
+
+  it("zeroes a daily post that repeats an earning daily post of an earlier week", async () => {
+    const s = await lane();
+    const text =
+      "Day 3 on $MYCEL: translated the claim guide into Spanish and two members used it.";
+    const me = {
+      organic_user_id: randomUUID(),
+      x_author_id: "1690000000000000999",
+      x_handle: "me",
+    };
+    const first = admitted(await s.admit(request(HOUR, { ...me, text }), HOUR + MIN));
+    await s.evaluate(first.body.contribution_id, HOUR + MIN + DAY, model(80));
+    const [epoch1] = await t.db
+      .select({ id: rewardIntakes.epochId })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, first.body.contribution_id));
+    await closeEpoch(
+      t.db,
+      { communityId: s.community.id, epochId: epoch1?.id as string },
+      { clock: clockAt(WEEK) },
+    );
+
+    // Week 2: the same text again from the same member, near-same text from another member, and
+    // a post of its own.
+    const again = admitted(await s.admit(request(WEEK + HOUR, { ...me, text }), WEEK + HOUR + MIN));
+    const near = admitted(
+      await s.admit(request(WEEK + 2 * HOUR, { text: `${text}!` }), WEEK + 2 * HOUR + MIN),
+    );
+    const own = admitted(await s.admit(request(WEEK + 3 * HOUR), WEEK + 3 * HOUR + MIN));
+    expect(again.body.epoch_index).toBe(2);
+    for (const [r, at] of [
+      [again, WEEK + HOUR + MIN + DAY],
+      [near, WEEK + 2 * HOUR + MIN + DAY],
+      [own, WEEK + 3 * HOUR + MIN + DAY],
+    ] as const) {
+      expect((await s.evaluate(r.body.contribution_id, at, model(80))).status).toBe("completed");
+    }
+    const at = WEEK + 2 * DAY;
+    for (const copy of [again, near]) {
+      const view = await s.status(copy.body.contribution_id, at);
+      expect(view?.score).toMatchObject({ points: "0", flags: expect.arrayContaining(["spam"]) });
+      expect(view?.score?.explanation).toMatch(/^Correction: Copy: .* an earlier week/);
+    }
+    expect((await s.status(own.body.contribution_id, at))?.score?.points).toBe("80");
+    // The week-1 original keeps its points.
+    expect((await s.status(first.body.contribution_id, at))?.score?.points).toBe("80");
   });
 
   it("reports a post the week closed on before its score as unscored", async () => {

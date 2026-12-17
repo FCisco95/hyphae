@@ -1,6 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { z } from "zod";
+import { CAPTURE_SOURCES } from "./capture.js";
 import { BASIS_POINTS, type PointUnits, wholePoints } from "./reward-points.js";
 
 // H-CONTRACT Part B commitments (ruled 2026-09-24): the hyphae-c14n/1 profile (B1), tagged
@@ -102,7 +103,7 @@ export const EvidencePayload = z.strictObject({
   url: z.string().nullable(),
   text: z.string(),
   capture: z.strictObject({
-    source: z.enum(["x_oembed", "telegram_text"]),
+    source: z.enum(CAPTURE_SOURCES),
     captured_at: timestamp,
     // Stored order.
     limitations: z.array(z.string()),

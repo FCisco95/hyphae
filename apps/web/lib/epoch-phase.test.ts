@@ -172,4 +172,15 @@ describe("the next raid to end", () => {
     expect(nextRaidEnd(feed(), now)).toBeNull();
     expect(nextRaidEnd(null, now)).toBeNull();
   });
+  it("is never the daily-post task, which is not a raid", () => {
+    const now = T("2026-11-12T10:00:00Z");
+    const daily = { ...raid("6", "open", "2026-11-12T12:00:00Z"), kind: "open" };
+    expect(
+      nextRaidEnd(
+        feed(daily as ReturnType<typeof raid>, raid("1", "open", "2026-11-13T00:00:00Z")),
+        now,
+      ),
+    ).toBe("2026-11-13T00:00:00Z");
+    expect(nextRaidEnd(feed(daily as ReturnType<typeof raid>), now)).toBeNull();
+  });
 });

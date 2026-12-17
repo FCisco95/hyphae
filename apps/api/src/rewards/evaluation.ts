@@ -461,7 +461,7 @@ export async function completeDispatch(
     const { epoch, payload, task } = await loadContext(tx, intake);
     const eligible = effort !== null && effortEligible(effort);
     // A daily post's reach bonus multiplies with effort; null for every other contribution.
-    const reach = await dailyReach(tx, dispatch.contributionId, payload.rubric.dailyPost);
+    const reach = await dailyReach(tx, intake, payload.rubric.dailyPost);
     const multiplierBps = withReach(eligible ? payload.effort.multiplierBps : NO_MULTIPLIER, reach);
     const prior = await latestDecision(tx, dispatch.contributionId);
     // An upgrade builds on what the post earned before the copy rule, not on the rule's own overlay.

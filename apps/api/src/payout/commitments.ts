@@ -1,4 +1,5 @@
 import {
+  type CaptureSource,
   configHash,
   type DecisionPayload,
   decisionPayloadHash,
@@ -75,7 +76,7 @@ export async function epochCommitments(tx: Db, epochId: string): Promise<EpochCo
       throw new Error(`commitments: intake ${intake.id} is outside its epoch's community`);
     }
     const capture = intake.capture as {
-      source: "x_oembed" | "telegram_text";
+      source: CaptureSource;
       capturedAt: string;
       limitations: string[];
     };

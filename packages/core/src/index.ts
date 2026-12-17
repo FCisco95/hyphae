@@ -1,6 +1,7 @@
 export * from "./admin-api.js";
 export * from "./allocation.js";
 export * from "./canonical.js";
+export * from "./capture.js";
 export * from "./commitments.js";
 export * from "./copy-match.js";
 export * from "./custody.js";

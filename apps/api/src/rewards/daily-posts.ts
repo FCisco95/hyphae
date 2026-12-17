@@ -7,16 +7,18 @@ import {
 } from "@hyphae/core";
 import {
   communities,
+  contributions,
   type Db,
   dailyPostReach,
   dailyPosts,
   epochs,
+  raidSubmissionReceipts,
   rewardConfigs,
   rewardDecisions,
   rewardIntakes,
   tasks,
 } from "@hyphae/db";
-import { and, desc, eq, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, isNull, lte, ne, sql } from "drizzle-orm";
 import {
   type DailyPostAccepted,
   type DailyPostError,
@@ -39,7 +41,14 @@ import {
   type RewardDeps,
   withCommunityLock,
 } from "./config.js";
-import { admitUnderLock, artifactKeyFor, type RewardIntake, scoreAfterOf } from "./intake.js";
+import type { EvaluationTarget } from "./evaluation.js";
+import {
+  admitUnderLock,
+  artifactKeyFor,
+  type Capture,
+  type RewardIntake,
+  scoreAfterOf,
+} from "./intake.js";
 
 // A member's daily post, forwarded by Organic (contract addendum 2026-12-17). Organic checked it;
 // Hyphae repeats what the request itself shows, admits it taskless (no timing decay) into the
@@ -54,6 +63,8 @@ const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
 // A reach snapshot or a post may be this far ahead of Hyphae's clock (two clocks, one minute).
 const CLOCK_SKEW_MS = 60_000;
+// The reach bonus counts the views of a post's first 24 hours (MYCEL 1.4.0).
+const REACH_WINDOW_MS = DAY_MS;
 
 // A JS instant in the A3 microsecond form the read API uses.
 export const usOf = (d: Date) => d.toISOString().replace("Z", "000Z");
@@ -63,9 +74,9 @@ export const DAILY_TASK_BRIEF =
   "Daily post: one original post on X a day about the coin, in your own words, sent through Organic. Scored about a day later; no timing decay.";
 
 // The community's daily-post task for the UTC day of `now` (kind `open`, no target post, never
-// announced; raid-alerts/alerts.ts notDailyPostTask), created by the first daily post of that day
-// under the community lock. For display only: a daily post is admitted taskless, so the task never
-// times it.
+// announced; daily-task.ts), created by the first daily post of that day under the community lock
+// and listed with the open raids (http/read-raids.ts). For display only: a daily post is admitted
+// taskless, so the task never times it.
 export async function ensureDailyTask(tx: Db, communityId: string, now: Date): Promise<string> {
   const opensAt = new Date(Math.floor(now.getTime() / DAY_MS) * DAY_MS);
   await tx
@@ -147,16 +158,27 @@ async function replayOf(
   return { status: 201, body: row.response as DailyPostAccepted };
 }
 
+// Queues an admitted post's evaluation inside the admission's own transaction, to start after
+// `startAfter` seconds (reward-send.ts sendEvaluationIn). The post and its job commit together
+// or not at all: a post admitted minutes before the week closes cannot lose its score to a
+// queue insert lost after the commit, which the recovery sweep would find only after the close.
+export type QueueEvaluationIn = (
+  tx: Db,
+  job: { communityId: string; target: EvaluationTarget },
+  startAfter: number,
+) => Promise<unknown>;
+
 export interface AdmitDailyPostInput {
   communityId: string;
   keyId: string;
   request: DailyPostRequest;
   // sha256 of the request's canonical JSON: the idempotency key answers only the same request.
   requestHash: string;
+  // Absent only in tests that run the evaluation themselves.
+  queue?: QueueEvaluationIn;
 }
 
-// The intake is returned only when this call admitted the post, so the caller queues its
-// evaluation once (a replay queues nothing; the recovery sweep covers a lost queue insert).
+// The intake is returned only when this call admitted the post (a replay queues nothing).
 export type DailyPostAdmission =
   | { status: 201; body: DailyPostAccepted; intake: RewardIntake | null }
   | Refusal;
@@ -215,7 +237,9 @@ export async function admitDailyPost(
         .limit(1);
       if (sameDay) return fail(409, "daily_limit");
     }
-    // An X post is admitted once in a community, whichever route sent it first.
+    // An X post is admitted once in a community, whichever route sent it first: a reward
+    // intake, a raid receipt, or a contribution the legacy lane stored before the reward weeks
+    // began (no intake), found by the status id at the end of its stored X URL.
     const artifactKey = artifactKeyFor({ statusId: request.x_post_id });
     const [samePost] = await tx
       .select({ id: rewardIntakes.id })
@@ -228,7 +252,33 @@ export async function admitDailyPost(
         ),
       )
       .limit(1);
-    if (samePost) return fail(409, "duplicate_post");
+    const [sameReceipt] = samePost
+      ? []
+      : await tx
+          .select({ id: raidSubmissionReceipts.id })
+          .from(raidSubmissionReceipts)
+          .where(
+            and(
+              eq(raidSubmissionReceipts.communityId, communityId),
+              eq(raidSubmissionReceipts.artifactKey, artifactKey),
+            ),
+          )
+          .limit(1);
+    // x_post_id is digits only (XId), so the pattern carries no other regex.
+    const [sameUrl] =
+      samePost || sameReceipt
+        ? []
+        : await tx
+            .select({ id: contributions.id })
+            .from(contributions)
+            .where(
+              and(
+                eq(contributions.communityId, communityId),
+                sql`${contributions.url} ~ ${`/status/${request.x_post_id}([/?#]|$)`}`,
+              ),
+            )
+            .limit(1);
+    if (samePost || sameReceipt || sameUrl) return fail(409, "duplicate_post");
 
     const member = known ?? (await ensureOrganicMember(tx, identity));
     const taskId = await ensureDailyTask(tx, communityId, now);
@@ -297,6 +347,15 @@ export async function admitDailyPost(
         receivedAt: now,
         beforeScore: true,
       });
+    }
+    // Last, so a failed insert rolls back everything above and Organic's retry starts afresh.
+    if (input.queue) {
+      const startAfter = Math.max(0, Math.ceil((scoreAfter.getTime() - now.getTime()) / 1000));
+      await input.queue(
+        tx,
+        { communityId, target: { contributionId: intake.contributionId } },
+        startAfter,
+      );
     }
     return { status: 201, body, intake };
   });
@@ -405,23 +464,33 @@ export interface DailyReach {
 }
 
 // The reach bonus of a daily post: the latest measured_at among the snapshots received before
-// its first decision. Null when the contribution is not a daily post or its pinned rubric has no
-// daily-post rules, so every other contribution is scored exactly as before.
+// its first decision and measured in the post's first day (the rubric's views in the first 24
+// hours; a later count is kept for display only). Null when the contribution is not Organic's
+// daily post or its pinned rubric has no daily-post rules, so every other contribution is scored
+// exactly as before and never reads a 0024 table: an image may run with MYCEL 1.4.0 pinned before
+// 0024 is applied.
 export async function dailyReach(
   tx: Db,
-  contributionId: string,
+  intake: { contributionId: string; capture: unknown },
   rules: DailyPostRules | undefined,
 ): Promise<DailyReach | null> {
-  if (!rules) return null;
+  if (!rules || (intake.capture as Capture).source !== "organic_x_api") return null;
   const [post] = await tx
-    .select({ id: dailyPosts.id })
+    .select({ id: dailyPosts.id, postedAt: dailyPosts.postedAt })
     .from(dailyPosts)
-    .where(eq(dailyPosts.contributionId, contributionId));
+    .where(eq(dailyPosts.contributionId, intake.contributionId));
   if (!post) return null;
+  const windowEnd = new Date(post.postedAt.getTime() + REACH_WINDOW_MS);
   const [used] = await tx
     .select({ impressions: dailyPostReach.impressions, measuredAt: dailyPostReach.measuredAt })
     .from(dailyPostReach)
-    .where(and(eq(dailyPostReach.dailyPostId, post.id), eq(dailyPostReach.beforeScore, true)))
+    .where(
+      and(
+        eq(dailyPostReach.dailyPostId, post.id),
+        eq(dailyPostReach.beforeScore, true),
+        lte(dailyPostReach.measuredAt, windowEnd),
+      ),
+    )
     .orderBy(desc(dailyPostReach.measuredAt))
     .limit(1);
   if (!used) return { bps: NO_REACH_BPS, snapshot: null };
@@ -464,7 +533,7 @@ export async function dailyPostStatus(
     const scoreAfter = scoreAfterOf(intake.capture) ?? intake.acceptedAt;
     let score: DailyPostStatus["score"] = null;
     if (decision) {
-      const reach = (await dailyReach(tx, post.contributionId, payload.rubric.dailyPost)) ?? {
+      const reach = (await dailyReach(tx, intake, payload.rubric.dailyPost)) ?? {
         bps: NO_REACH_BPS,
         snapshot: null,
       };

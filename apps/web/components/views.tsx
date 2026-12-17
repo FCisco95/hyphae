@@ -632,6 +632,14 @@ function Revision({ r }: { r: RevisionV1 }) {
   );
 }
 
+// Where the work's text was read: X's embed for a Telegram submission of an X link, the Telegram
+// message itself, or Organic's X read of a daily post.
+const CAPTURED_FROM: Record<ContributionV1["capture"]["source"], string> = {
+  x_oembed: "X",
+  telegram_text: "Telegram",
+  organic_x_api: "X, sent through Organic",
+};
+
 export function ContributionView({ c }: { c: ContributionV1 }) {
   return (
     <>
@@ -655,8 +663,7 @@ export function ContributionView({ c }: { c: ContributionV1 }) {
       <Panel title="The work">
         <blockquote>{c.text}</blockquote>
         <p className="muted">
-          Captured {utc(c.capture.captured_at)} from{" "}
-          {c.capture.source === "x_oembed" ? "X" : "Telegram"}
+          Captured {utc(c.capture.captured_at)} from {CAPTURED_FROM[c.capture.source]}
           {c.url && (
             <>
               {" · "}

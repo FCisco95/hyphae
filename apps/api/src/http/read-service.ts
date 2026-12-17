@@ -1,4 +1,5 @@
 import {
+  type CaptureSource,
   type ClaimV1,
   type CommunityV1,
   type ContributionRowV1,
@@ -1367,7 +1368,7 @@ export async function readContribution(
       .orderBy(desc(rewardNominations.acceptedAt))
       .limit(1);
     const capture = intake.capture as {
-      source: "x_oembed" | "telegram_text";
+      source: CaptureSource;
       capturedAt: string;
       limitations: string[];
     };

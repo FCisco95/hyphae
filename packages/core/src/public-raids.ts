@@ -44,7 +44,8 @@ const timestamp = z.iso.datetime({ precision: null });
 export const PublicRaidSchema = z.strictObject({
   id: z.uuid(),
   status: z.enum(["open", "scheduled", "closed", "cancelled"]),
-  // Added inside v1: an older api omits them. Every served raid today is an X post raid.
+  // Added inside v1: an older api omits them. `raid` is an X post raid; `open` is the
+  // community's daily-post task for the day (no post, no Telegram submission, no timing).
   kind: z.enum(["raid", "open"]).optional(),
   // From the reward configuration pinned to the epoch the raid opened in; null when there is none,
   // and for a cancelled raid.

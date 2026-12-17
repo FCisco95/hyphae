@@ -2,6 +2,7 @@ import { PublicRaidsSchema } from "@hyphae/core";
 import { communities, raidLifecycleEvents, tasks } from "@hyphae/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { DAILY_TASK_BRIEF } from "../rewards/daily-posts.js";
 import { createTestDb, seedCommunity, seedRewardLane, T0 } from "../rewards/test-db.js";
 import { readRaids } from "./read-raids.js";
 import { readRoutes } from "./routes.js";
@@ -198,4 +199,38 @@ it("computes full credit from the timing pinned to the epoch the raid opened in"
 it("serves no full-credit time for a cancelled raid", async () => {
   const body = PublicRaidsSchema.parse(await readRaids(t.db, mint, now));
   expect(body.raids.find((raid) => raid.id === cancelledId)?.full_credit_until).toBeNull();
+});
+it("serves the day's daily-post task beside the raids, with its own kind and no timing", async () => {
+  const lane = await seedRewardLane(t.db);
+  const day = 86_400_000;
+  const today = new Date(Math.floor((T0.getTime() + day) / day) * day);
+  const daily = {
+    communityId: lane.community.id,
+    kind: "open" as const,
+    status: "open" as const,
+    brief: DAILY_TASK_BRIEF,
+  };
+  const [current] = await t.db
+    .insert(tasks)
+    .values([
+      { ...daily, opensAt: today, closesAt: new Date(today.getTime() + day) },
+      { ...daily, opensAt: new Date(today.getTime() - day), closesAt: today },
+    ])
+    .returning();
+  const at = new Date(today.getTime() + 3_600_000);
+  const body = PublicRaidsSchema.parse(await readRaids(t.db, lane.community.mint, at));
+  // Only today's task: a closed day is not a recent raid.
+  expect(body.raids).toEqual([
+    {
+      id: current?.id,
+      status: "open",
+      kind: "open",
+      opens_at: today.toISOString().replace("Z", "000Z"),
+      closes_at: new Date(today.getTime() + day).toISOString().replace("Z", "000Z"),
+      // A daily post has no timing decay, so no full-credit deadline.
+      full_credit_until: null,
+      brief: DAILY_TASK_BRIEF,
+      post: null,
+    },
+  ]);
 });

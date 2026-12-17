@@ -1,4 +1,10 @@
-import { CUSTODY_POLICY_URL, CUSTODY_SUMMARY, ReadApiV1, ReadApiV1Loose } from "@hyphae/core";
+import {
+  type ContributionV1,
+  CUSTODY_POLICY_URL,
+  CUSTODY_SUMMARY,
+  ReadApiV1,
+  ReadApiV1Loose,
+} from "@hyphae/core";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AboutView, JoinView } from "./community.js";
@@ -329,6 +335,14 @@ describe("ContributionView", () => {
     expect(t).toContain("claude-sonnet-5");
     expect(t).toContain("aaaaaaaaaaaa");
     expect(t).not.toMatch(NEVER);
+  });
+
+  it("names where the work was captured: X, Telegram, or X through Organic", () => {
+    const capture = (source: ContributionV1["capture"]["source"]) =>
+      text(<ContributionView c={{ ...f.offTopic, capture: { ...f.offTopic.capture, source } }} />);
+    expect(capture("x_oembed")).toMatch(/from X ·/);
+    expect(capture("telegram_text")).toMatch(/from Telegram/);
+    expect(capture("organic_x_api")).toMatch(/from X, sent through Organic/);
   });
 
   it("shows a contribution score without the private member checklist", () => {

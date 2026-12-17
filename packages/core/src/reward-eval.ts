@@ -145,7 +145,8 @@ const CALIBRATION_V4 = [
   "- A daily post that does not name the coin's ticker as a cashtag is off_topic.",
   '- Any price hype or push to buy in a daily post is guideline_breach, even when reasoned: "100x", "moon", "pump", "buy now", "get in", "don\'t miss", "still early" as a buy signal, a price or market-cap target, promised or expected gains.',
   "- Honest criticism of the coin or the project, said specifically, scores exactly as praise does. Never mark a daily post down for being negative or up for being positive.",
-  '- The ticker with generic hype ("$TICKER to the moon", "best community ever", "LFG") is low_effort and stays below 50. A copy of another post or of the member\'s own earlier one is spam. Text that reads like an unedited AI draft is ai_slop.',
+  '- The ticker with generic hype ("$TICKER to the moon", "best community ever", "LFG") is low_effort and stays below 50. A copy of another post or of the member\'s own earlier one is spam.',
+  '- AI spam in a daily post is spam (a hard zero): generic machine-written text with nothing of the member\'s own, no work, reason or detail only someone involved would know, that would read the same under any coin ("ever-evolving landscape", "a testament to", "fostering growth"). Real work of the member\'s own in text that reads like an unedited AI draft is ai_slop, capped as the flags say, never spam.',
   "- A disclosure tag is neither required nor rewarded: its presence or absence changes nothing.",
   "- Views, likes, reposts and followers are not shown to you and never earn quality; code applies reach after you answer.",
 ].join("\n");

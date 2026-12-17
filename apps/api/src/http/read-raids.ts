@@ -17,6 +17,7 @@ import {
 import { and, asc, desc, eq, gt, inArray, lte, or } from "drizzle-orm";
 import { isoUs, readOnly } from "../pg.js";
 import { RewardConfigPayload } from "../rewards/config.js";
+import { dailyPostTask } from "../rewards/daily-task.js";
 import type { ReadClock } from "./read-service.js";
 
 export const raidColumns = {
@@ -89,7 +90,9 @@ export function publicRaid(
     kind: row.kind,
     opens_at: row.opens_at,
     closes_at: row.closes_at,
-    full_credit_until: status === "cancelled" ? null : fullUntil(row.opensAt),
+    // The daily-post task (kind open) has no timing decay, so no full-credit deadline.
+    full_credit_until:
+      status === "cancelled" || row.kind === "open" ? null : fullUntil(row.opensAt),
     brief: hidden ? "" : clipRaidText(row.brief, 2000),
     post:
       !hidden && post
@@ -98,7 +101,7 @@ export function publicRaid(
   };
 }
 
-// Only approved raid records and public post snapshots. Never select member IDs,
+// Only approved raid records, the day's daily-post task, and public post snapshots. Never select member IDs,
 // chat IDs, message IDs, proposals, moderation reasons or private submission sessions.
 export function readRaids(db: Db, mint: string, clock: ReadClock): Promise<PublicRaids | null> {
   return readOnly(db, async (tx) => {
@@ -112,10 +115,18 @@ export function readRaids(db: Db, mint: string, clock: ReadClock): Promise<Publi
       .where(eq(communities.mint, mint));
     if (!community) return null;
     const scope = and(eq(tasks.communityId, community.id), eq(tasks.kind, "raid"));
+    // The day's daily-post task is listed with the open raids; a closed day is not a recent raid.
     const active = await tx
       .select(raidColumns)
       .from(tasks)
-      .where(and(scope, eq(tasks.status, "open"), gt(tasks.closesAt, now)))
+      .where(
+        and(
+          eq(tasks.communityId, community.id),
+          or(eq(tasks.kind, "raid"), dailyPostTask),
+          eq(tasks.status, "open"),
+          gt(tasks.closesAt, now),
+        ),
+      )
       .orderBy(asc(tasks.closesAt), asc(tasks.id))
       .limit(20);
     const recent = await tx

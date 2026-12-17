@@ -1,3 +1,5 @@
+import type { Db } from "@hyphae/db";
+import { submissionQueueDb } from "../member-journey/queue-db.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
 import { boss, QUEUES } from "./queue.js";
 
@@ -22,6 +24,15 @@ export const RETRIEVAL_DELAY_SECONDS: Record<number, number> = { 2: 60, 3: 300 }
 // idempotent, so the queues keep pg-boss's standard policy.
 export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
   boss.send(QUEUES.rewardEvaluation, job, startAfter ? { startAfter } : {});
+
+// The same job inserted in the caller's transaction (member-journey/queue-db.ts, as the raid
+// receipts do): it commits with the rows that need it, or not at all. A daily post's admission
+// queues its evaluation this way.
+export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: number) =>
+  boss.send(QUEUES.rewardEvaluation, job, {
+    ...(startAfter ? { startAfter } : {}),
+    db: submissionQueueDb(tx),
+  });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

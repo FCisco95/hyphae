@@ -81,6 +81,28 @@ function RaidCard({
   );
 }
 
+// The community's daily-post task, listed with the raids (kind open): one original post on X a
+// day, sent through Organic. It has no target post and takes no Telegram submission.
+function DailyPostCard({ task }: { task: PublicRaid }) {
+  return (
+    <article className="raid-card">
+      <div className="raid-card-heading">
+        <h3 className="raid-title">Daily post</h3>
+        <span className={`raid-status raid-status-${task.status}`}>
+          {task.status === "open" ? "Open" : "Closed"}
+        </span>
+      </div>
+      <p className="raid-deadline">
+        Today's task closes <time dateTime={task.closes_at}>{utc(task.closes_at)}</time>
+      </p>
+      {task.brief ? <p className="raid-brief">{task.brief}</p> : null}
+      <p className="small muted">
+        Organic checks each post and sends it here; not the Telegram bot.
+      </p>
+    </article>
+  );
+}
+
 // A finished raid on one line: what it was, how it ended, where to read it.
 function PastRaid({ raid }: { raid: PublicRaid }) {
   return (
@@ -153,9 +175,13 @@ export function RaidsView({
               // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolling region must take focus, or keyboard users cannot scroll it
               tabIndex={0}
             >
-              {active.map((raid) => (
-                <RaidCard key={raid.id} raid={raid} accepting={accepting} base={base} />
-              ))}
+              {active.map((raid) =>
+                raid.kind === "open" ? (
+                  <DailyPostCard key={raid.id} task={raid} />
+                ) : (
+                  <RaidCard key={raid.id} raid={raid} accepting={accepting} base={base} />
+                ),
+              )}
             </section>
           ) : (
             <div className="raid-empty">

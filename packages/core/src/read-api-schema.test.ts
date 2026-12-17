@@ -199,6 +199,15 @@ describe("read API v1 schemas", () => {
     ).toBe(false);
   });
 
+  it("serve each capture source, including Organic's X API read of a daily post", () => {
+    for (const source of ["x_oembed", "telegram_text", "organic_x_api"]) {
+      const captured = { ...contribution, capture: { ...contribution.capture, source } };
+      expect(ok(ReadApiV1.contribution, captured)).toBe(true);
+    }
+    const other = { ...contribution, capture: { ...contribution.capture, source: "x_api" } };
+    expect(ok(ReadApiV1.contribution, other)).toBe(false);
+  });
+
   it("refuse millisecond timestamps", () => {
     expect(ok(ReadApiV1.community, { ...community, as_of: "2026-09-25T10:04:05.123Z" })).toBe(
       false,

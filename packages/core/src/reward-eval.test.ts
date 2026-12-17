@@ -84,7 +84,7 @@ describe("prompt versions", () => {
 // Epochs 3 onward pinned reward-eval/2 by this hash (CHANGELOG, aa244562…).
 const REWARD_EVAL_2_HASH = "aa244562bd65365a547a8f7ad7a02cbd85fb99cffd75d552a644c1f9d6608725";
 // reward-eval/4 as written for rubric 1.4.0 (2026-12-17); an edit is a new version.
-const REWARD_EVAL_4_HASH = "add42070bd9ca4316a568b897ce2ca5bb82438609ead52645bab5aeda8d3ed73";
+const REWARD_EVAL_4_HASH = "8371810c9b1e7c6555725571383e5c1360cae6a88604f26da0fa684f3ac5fc36";
 
 describe("reward-eval/4 (daily posts)", () => {
   it("leaves reward-eval/2 byte-for-byte and pins /4 by its own hash", () => {
@@ -114,6 +114,8 @@ describe("reward-eval/4 (daily posts)", () => {
       "Honest criticism of the coin or the project, said specifically, scores exactly as praise does",
       "is low_effort and stays below 50",
       "A copy of another post or of the member's own earlier one is spam",
+      "AI spam in a daily post is spam (a hard zero)",
+      "Real work of the member's own in text that reads like an unedited AI draft is ai_slop",
       "A disclosure tag is neither required nor rewarded",
       "never earn quality; code applies reach after you answer",
     ]) {

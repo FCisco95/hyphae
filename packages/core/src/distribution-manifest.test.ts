@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { getAddressDecoder, getAddressEncoder } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 import {
+  configHash,
   DistributionAuditManifest,
   distributionAuditHash,
   MemberDistributionManifest,
@@ -30,6 +32,14 @@ const wallet = (n: number) => getAddressDecoder().decode(new Uint8Array(32).fill
 const hash = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
 const MINT = wallet(200);
 const PROGRAM = "EAz8WkyUbGqr3ewSLpk94GWEoiWsvMENE5zV7Tvh4d6E";
+// Each week's pinned reward configuration; the rebuild reads only its rubric, and checks the
+// whole payload against the config hash the manifests commit.
+const rubricFile = (v: string) =>
+  JSON.parse(
+    readFileSync(new URL(`../../../docs/rubrics/mycel-${v}.json`, import.meta.url), "utf8"),
+  );
+const PLAIN = { rubric: rubricFile("1.3.0"), effort: { multiplierBps: 15_000 } };
+const CAPPED = { rubric: rubricFile("1.4.0"), effort: { multiplierBps: 15_000 } };
 const policy: PayoutPolicy = {
   thresholdVolumeLamports: 100n * SOL,
   basis: "cumulative",
@@ -66,7 +76,7 @@ const weeks: PendingEpoch[] = [
 ];
 
 // The B7 manifests the API builds for each week, carrying that week's slice share.
-function evidence(d: Distribution): DistributionEpochEvidence[] {
+function evidence(d: Distribution, config: unknown = PLAIN): DistributionEpochEvidence[] {
   return weeks.map((w) => {
     const index = w.index.toString();
     const epoch = {
@@ -84,7 +94,7 @@ function evidence(d: Distribution): DistributionEpochEvidence[] {
         community_id: uuid(900),
         mint: MINT,
         epoch,
-        config_hash: hash(9),
+        config_hash: configHash(config),
         member_id: m.memberId,
         wallet: m.wallet,
         entries: [
@@ -120,7 +130,8 @@ function evidence(d: Distribution): DistributionEpochEvidence[] {
     });
     return {
       epoch,
-      configHash: hash(9),
+      configHash: configHash(config),
+      config,
       snapshot: { closed_at: epoch.closes_at, cutoff_assumption: "intake closed at closes_at" },
       entries: members
         .flatMap((m) => m.entries.map((e) => ({ ...e, member_id: m.member_id })))
@@ -210,9 +221,12 @@ describe("assembleDistribution (B10, B11)", () => {
 
 describe("a pinned per-member cap (MYCEL 1.4.0)", () => {
   const capped = weeks.map((w) => ({ ...w, memberCapBps: 1000n }));
-  const build = (withCap: boolean) => {
+  const build = (
+    config: unknown,
+    tamper: (e: DistributionEpochEvidence) => DistributionEpochEvidence = (e) => e,
+  ) => {
     const distribution = buildDistribution(capped);
-    const epochs = evidence(distribution).map((e) => (withCap ? { ...e, memberCapBps: 1000n } : e));
+    const epochs = evidence(distribution, config).map(tamper);
     return assembleDistribution({
       network: "solana:mainnet",
       programId: PROGRAM,
@@ -226,8 +240,8 @@ describe("a pinned per-member cap (MYCEL 1.4.0)", () => {
     });
   };
 
-  it("rebuilds each week with its own cap and records it in the audit", () => {
-    const a = build(true);
+  it("rebuilds each week with the cap its committed configuration pins, and audits it", () => {
+    const a = build(CAPPED);
     const slices = a.audit.epochs.filter((e) => e.merged_into === null);
     expect(slices.map((e) => e.cap_bps)).toEqual(["1000", "1000"]);
     const uncapped = assemble();
@@ -236,8 +250,21 @@ describe("a pinned per-member cap (MYCEL 1.4.0)", () => {
     );
   });
 
-  it("refuses capped shares whose evidence does not carry the cap", () => {
-    expect(() => build(false)).toThrow(/does not follow from its evidence/);
+  it("refuses capped shares under a configuration that pins no cap", () => {
+    expect(() => build(PLAIN)).toThrow(/does not follow from its evidence/);
+  });
+
+  it("refuses a configuration other than the one the manifests commit", () => {
+    // The capped payload under the uncapped hash, and the other way round.
+    expect(() => build(PLAIN, (e) => ({ ...e, config: CAPPED }))).toThrow(
+      /configuration is not the one its config hash commits/,
+    );
+    expect(() => build(CAPPED, (e) => ({ ...e, config: PLAIN }))).toThrow(
+      /configuration is not the one its config hash commits/,
+    );
+    expect(() => build(CAPPED, (e) => ({ ...e, config: { ...CAPPED, rubric: null } }))).toThrow(
+      /configuration is not the one its config hash commits/,
+    );
   });
 });
 

@@ -17,6 +17,7 @@ import {
   epochs,
   leaves,
   payoutPolicies,
+  rewardConfigs,
 } from "@hyphae/db";
 import { and, asc, eq, inArray, isNotNull, isNull, notExists, or, sql } from "drizzle-orm";
 import { readOnly } from "../pg.js";
@@ -438,6 +439,14 @@ export async function settleCommunity(
       const manifests = await epochManifestsIn(tx, j.ref, j.gate, settings, (memberId) =>
         shareOf ? shareOf.get(memberId) : zero,
       );
+      // The pinned configuration itself: the rebuild checks it against the committed config hash
+      // and reads the epoch's member cap from it.
+      const [pinned] = await tx
+        .select({ payload: rewardConfigs.payload })
+        .from(epochs)
+        .innerJoin(rewardConfigs, eq(rewardConfigs.id, epochs.rewardConfigId))
+        .where(eq(epochs.id, j.ref.epochId));
+      if (!pinned) throw new Error(`settle: epoch ${j.ref.epochId} has no pinned configuration`);
       evidence.push({
         epoch: manifests.base.epoch,
         configHash: manifests.base.config_hash,
@@ -450,7 +459,7 @@ export async function settleCommunity(
         volumeLamports: j.input.volumeLamports,
         rulesTestId: j.gate.testId,
         hold: { mint: j.gate.hold.mint, threshold_raw: j.gate.hold.thresholdRaw.toString() },
-        ...(j.gate.memberCapBps !== undefined && { memberCapBps: j.gate.memberCapBps }),
+        config: pinned.payload,
       });
       cleared.push({ epochId: j.ref.epochId, members: await clearedMembers(tx, j.ref.epochId) });
     }

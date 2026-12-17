@@ -40,10 +40,21 @@ beforeEach(() => {
   failQueue = false;
 });
 
+// The queue insert runs in the admission's own transaction: it sees the rows it is queued for.
 const service = () =>
   dailyPostService(t.db, {
     clock: async () => NOW,
-    queue: async (job, startAfter) => {
+    queue: async (tx, job, startAfter) => {
+      const [own] = await tx
+        .select({ id: dailyPosts.id })
+        .from(dailyPosts)
+        .where(
+          eq(
+            dailyPosts.contributionId,
+            "contributionId" in job.target ? job.target.contributionId : "",
+          ),
+        );
+      if (!own) throw new Error("queued outside the admission's transaction");
       if (failQueue) throw new Error("queue down");
       queued.push({ job, startAfter });
     },
@@ -147,10 +158,24 @@ describe("the daily-post routes with the switch on", () => {
     expect(row?.response).toEqual(body);
   });
 
-  it("still answers 201 when the queue insert fails: the recovery sweep re-sends it", async () => {
+  it("admits nothing when its queue insert fails (503), so the retry is admitted and queued", async () => {
+    const req = request();
     failQueue = true;
-    const r = await call("POST", postPath(lane.community.mint), request());
-    expect(r.status).toBe(201);
+    const r = await call("POST", postPath(lane.community.mint), req);
+    expect(r.status).toBe(503);
+    expect(await r.json()).toEqual({ error: "unavailable" });
+    const none = await t.db
+      .select({ id: dailyPosts.id })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.xPostId, req.x_post_id));
+    expect(none).toEqual([]);
+    expect(queued).toEqual([]);
+
+    failQueue = false;
+    const retry = await call("POST", postPath(lane.community.mint), req);
+    expect(retry.status).toBe(201);
+    const body = DailyPostAcceptedSchema.parse(await retry.json());
+    expect(queued.map((q) => q.job.target)).toEqual([{ contributionId: body.contribution_id }]);
   });
 
   it("replays the first answer for the same request and refuses another body under its key", async () => {

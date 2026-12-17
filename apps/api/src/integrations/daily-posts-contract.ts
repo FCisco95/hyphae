@@ -10,7 +10,11 @@ const COUNT_MAX = 1_000_000_000_000;
 const count = z.number().int().min(0).max(COUNT_MAX);
 // A decimal X id: a status id or a user id. Never parsed as a JS number (they exceed 2^53).
 export const XId = z.string().regex(/^[1-9]\d{0,24}$/);
-const isoOffset = z.iso.datetime({ offset: true });
+// An instant with an offset, to the millisecond at most: Hyphae stores milliseconds, so two finer
+// instants in one millisecond would be one row (a false reach_conflict).
+const isoOffset = z.iso
+  .datetime({ offset: true })
+  .refine((v) => !/\.\d{4,}/.test(v), "at most millisecond precision");
 const isoUs = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
 const uuid = z.uuid();
 

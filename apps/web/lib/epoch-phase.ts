@@ -81,10 +81,11 @@ export function remaining(ms: number): string {
   return `${s}s`;
 }
 
-// The open raid that ends first, if any, as its UTC close time.
+// The open raid that ends first, if any, as its UTC close time. The daily-post task (kind open)
+// is listed with the raids but is not one.
 export function nextRaidEnd(raids: PublicRaids | null | undefined, nowMs: number): string | null {
   const open = (raids?.raids ?? [])
-    .filter((r) => r.status === "open" && Date.parse(r.closes_at) > nowMs)
+    .filter((r) => r.kind !== "open" && r.status === "open" && Date.parse(r.closes_at) > nowMs)
     .sort((a, b) => Date.parse(a.closes_at) - Date.parse(b.closes_at));
   return open[0]?.closes_at ?? null;
 }

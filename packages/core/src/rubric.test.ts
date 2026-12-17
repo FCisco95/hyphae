@@ -83,6 +83,13 @@ describe("rubric", () => {
     );
     // No disclosure tag, no strikes (never built), and an AI draft is capped, not zeroed.
     expect(g).toMatch(/No disclosure tag is required or checked/);
+    // The inherited transparency rule asks for a disclosure in replies and quotes only.
+    expect(g).toMatch(
+      /In replies and quotes, a reward relationship must be disclosed clearly where applicable \(a daily post needs no disclosure tag\)/,
+    );
+    expect(g).not.toMatch(/\. A reward relationship must be disclosed/);
+    // AI spam is a zero and is told apart from an AI-assisted draft of real work, which is capped.
+    expect(g).toMatch(/AI spam \(generic machine-written text with nothing of your own/);
     expect(g).not.toMatch(/Strikes/);
     expect(g).toMatch(/capped at 79, or at 40 when obvious/);
     // Replies keep 1.3.0's price rule; the criteria keep their keys and weights.

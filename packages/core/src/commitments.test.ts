@@ -209,6 +209,14 @@ describe("payload validation", () => {
     expect(evidencePayloadHash(reordered)).toBe(evidencePayloadHash(evidence));
   });
 
+  it("commits a daily post captured by Organic's X API read, and no unknown source", () => {
+    const daily = { ...evidence, capture: { ...evidence.capture, source: "organic_x_api" } };
+    expect(evidencePayloadHash(daily as EvidencePayload)).toMatch(/^[0-9a-f]{64}$/);
+    expect(evidencePayloadHash(daily as EvidencePayload)).not.toBe(evidencePayloadHash(evidence));
+    const other = { ...evidence, capture: { ...evidence.capture, source: "x_api" } };
+    expect(() => evidencePayloadHash(other as unknown as EvidencePayload)).toThrow();
+  });
+
   it("refuses a missing field, a millisecond timestamp and an upper-case hash", () => {
     const { raid_id: _, ...missing } = evidence;
     expect(() => evidencePayloadHash(missing as EvidencePayload)).toThrow();

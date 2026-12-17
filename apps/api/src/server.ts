@@ -22,7 +22,7 @@ import { integrationRoutes } from "./integrations/routes.js";
 import { memberRulesTest } from "./integrations/rules-test.js";
 import { telegramRaidDeps } from "./integrations/telegram.js";
 import { startQueue } from "./jobs/queue.js";
-import { sendEvaluation } from "./jobs/reward-send.js";
+import { sendEvaluationIn } from "./jobs/reward-send.js";
 import { telegramLinkedNotifier } from "./link/notify.js";
 import { assertProofConfig, proofConfig } from "./link/proof-config.js";
 import { linkRoutes } from "./link/routes.js";
@@ -114,9 +114,7 @@ app.route(
     postRaid: (mint, keyId, request) => postRaid(raidDeps, mint, keyId, request),
     memberRulesTest: (mint, wallet) => memberRulesTest(db, mint, wallet),
     dailyPosts:
-      env.DAILY_POSTS_ENABLED === "on"
-        ? dailyPostService(db, { queue: (job, startAfter) => sendEvaluation(job, startAfter) })
-        : null,
+      env.DAILY_POSTS_ENABLED === "on" ? dailyPostService(db, { queue: sendEvaluationIn }) : null,
   }),
 );
 app.route(

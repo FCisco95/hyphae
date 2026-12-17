@@ -28,6 +28,46 @@ const feed: PublicRaids = {
 const fixtureEpoch = community.epochs[0];
 if (!fixtureEpoch) throw new Error("Missing fixture epoch");
 
+const dailyTask = {
+  id: "00000000-0000-4000-8000-0000000000d1",
+  status: "open" as const,
+  kind: "open" as const,
+  opens_at: "2026-10-09T00:00:00Z",
+  closes_at: "2026-10-10T00:00:00Z",
+  full_credit_until: null,
+  brief:
+    "Daily post: one original post on X a day about the coin, in your own words, sent through Organic. Scored about a day later; no timing decay.",
+  post: null,
+};
+
+describe("the daily-post task beside the raids", () => {
+  it("shows as its own card, sent through Organic, with no Telegram submission link", () => {
+    const html = renderToStaticMarkup(
+      <RaidsView
+        community={community}
+        result={{ ok: true, data: { ...feed, raids: [dailyTask] } }}
+      />,
+    );
+    expect(html).toContain("Daily post");
+    expect(html).toContain("sent through Organic");
+    expect(html).not.toContain("Community raid");
+    expect(html).not.toContain("The original post link is unavailable");
+    expect(html).not.toContain("How to submit your work");
+    expect(html).not.toContain("No open raids right now");
+  });
+
+  it("leaves the raids beside it as they were", () => {
+    const html = renderToStaticMarkup(
+      <RaidsView
+        community={community}
+        result={{ ok: true, data: { ...feed, raids: [...feed.raids, dailyTask] } }}
+      />,
+    );
+    expect(html).toContain("Post by @owner");
+    expect(html.match(/How to submit your work/g)).toHaveLength(1);
+  });
+});
+
 describe("raid workspace", () => {
   it("shows real post text and deadlines safely, with a distinct epoch cutoff and account entry", () => {
     const html = renderToStaticMarkup(
