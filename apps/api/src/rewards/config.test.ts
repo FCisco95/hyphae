@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import {
+  DAILY_POST_PROMPT_VERSION,
   EFFORT_CRITERIA_V1,
   promptTemplateHash,
   REWARD_PROMPT_VERSION,
@@ -8,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildRewardConfigPayload,
   configDigest,
+  currentPromptPin,
   DEFAULT_REWARD_POLICY,
   earliestActivationEpoch,
   nextWindow,
@@ -157,6 +160,58 @@ describe("RewardConfigPayload validation", () => {
       p.rubric.timing.zeroAt = 360;
       p.timing.zeroCreditAtMs = 21_600_000;
     }, /zeroCreditAtMs/);
+  });
+});
+
+describe("daily-post configurations", () => {
+  const daily = RubricSchema.parse(
+    JSON.parse(
+      readFileSync(new URL("../../../../docs/rubrics/mycel-1.4.0.json", import.meta.url), "utf8"),
+    ),
+  );
+  const payload = buildRewardConfigPayload(daily, { copy: true });
+  const issues = (p: unknown) => {
+    const result = RewardConfigPayload.safeParse(p);
+    return result.success ? "" : result.error.issues.map((i) => i.message).join("\n");
+  };
+
+  it("pins the daily-post prompt for a rubric with daily-post rules, and the current one otherwise", () => {
+    expect(currentPromptPin(daily)).toEqual({
+      promptVersion: DAILY_POST_PROMPT_VERSION,
+      promptTemplateHash: promptTemplateHash(DAILY_POST_PROMPT_VERSION),
+    });
+    expect(currentPromptPin(rubric).promptVersion).toBe(REWARD_PROMPT_VERSION);
+    expect(payload.scoring.promptVersion).toBe("reward-eval/4");
+    expect(payload.rubric.memberCapBps).toBe(1000);
+  });
+
+  it("leaves an earlier rubric's payload byte for byte as it was", () => {
+    const before = buildRewardConfigPayload(rubric, { copy: true });
+    expect(before.scoring.promptVersion).toBe("reward-eval/2");
+    expect(JSON.stringify(before)).not.toMatch(/dailyPost|memberCapBps|ticker/);
+  });
+
+  it("refuses daily-post rules judged by a prompt that does not know them", () => {
+    for (const version of ["reward-eval/2", "reward-eval/3", "reward-jev/1"]) {
+      expect(
+        issues({ ...payload, scoring: { ...payload.scoring, promptVersion: version } }),
+      ).toMatch(/needs a daily-post prompt/);
+    }
+  });
+
+  it("refuses the daily-post prompt under a rubric without daily-post rules", () => {
+    const plain = buildRewardConfigPayload(rubric, { copy: true });
+    expect(issues({ ...plain, scoring: payload.scoring })).toMatch(
+      /needs a rubric with daily-post/,
+    );
+  });
+
+  it("refuses daily-post rules without a ticker or without the copy rule", () => {
+    const { ticker: _ticker, ...noTicker } = payload.rubric;
+    expect(issues({ ...payload, rubric: noTicker })).toMatch(/ticker/);
+    const { copy: _copy, ...noCopy } = payload;
+    expect(issues(noCopy)).toMatch(/copy rule/);
+    expect(() => buildRewardConfigPayload(daily)).toThrow(/copy rule/);
   });
 });
 

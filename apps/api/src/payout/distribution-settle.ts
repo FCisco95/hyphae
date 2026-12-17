@@ -156,6 +156,7 @@ function finalGate(gate: PayoutGate, now: Date): JudgedGate | null {
     hold: gate.hold,
     members: gate.members,
     snapshot: gate.snapshot,
+    ...(gate.memberCapBps !== undefined && { memberCapBps: gate.memberCapBps }),
   };
 }
 
@@ -418,6 +419,7 @@ export async function settleCommunity(
       accrualLamports: j.input.accrualLamports,
       volumeLamports: j.input.volumeLamports,
       members: j.gate.members.map(toMember),
+      ...(j.gate.memberCapBps !== undefined && { memberCapBps: j.gate.memberCapBps }),
     }));
     const decision = decide(policy, pending);
     if (decision.outcome === "rolled_over") {
@@ -448,6 +450,7 @@ export async function settleCommunity(
         volumeLamports: j.input.volumeLamports,
         rulesTestId: j.gate.testId,
         hold: { mint: j.gate.hold.mint, threshold_raw: j.gate.hold.thresholdRaw.toString() },
+        ...(j.gate.memberCapBps !== undefined && { memberCapBps: j.gate.memberCapBps }),
       });
       cleared.push({ epochId: j.ref.epochId, members: await clearedMembers(tx, j.ref.epochId) });
     }

@@ -108,6 +108,8 @@ export interface JudgedGate {
   hold: HoldRequirement;
   members: MemberVerdict[];
   snapshot: JudgedSnapshot;
+  // The pinned rubric's per-member cap; absent, P10's cap.
+  memberCapBps?: bigint;
 }
 
 // A member's share of a pot, in lamports, as the allocation computes it (P10, P11).
@@ -237,6 +239,7 @@ export async function buildPublication(
         pointUnits: BigInt(m.pointUnits),
         payable: m.status === "payable",
       })),
+      gate.memberCapBps,
     );
     const shareOf = new Map(allocation.members.map((m) => [m.memberId, m]));
     const { base, entries, members, manifestHash } = await epochManifestsIn(

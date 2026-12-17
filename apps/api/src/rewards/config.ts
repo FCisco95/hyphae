@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   COPY_THRESHOLD_BPS,
   canonicalJson,
+  DAILY_POST_PROMPT_VERSION,
+  DAILY_POST_PROMPT_VERSIONS,
   EFFORT_CRITERIA_V1,
   MAX_WHOLE_POINTS,
   POINT_UNITS_PER_POINT,
@@ -91,6 +93,40 @@ export const RewardConfigPayload = z
         message: "timing.zeroCreditAtMs must exceed timing.fullCreditUntilMs",
       });
     }
+    // Daily posts (2026-12-17): a rubric with daily-post rules is judged only by a prompt that
+    // knows them, and a prompt written for daily posts only under such a rubric. Every earlier
+    // configuration has neither, so it parses exactly as before.
+    const dailyPrompt = (DAILY_POST_PROMPT_VERSIONS as readonly string[]).includes(
+      p.scoring.promptVersion,
+    );
+    if (p.rubric.dailyPost && !dailyPrompt) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["scoring", "promptVersion"],
+        message: `a rubric with daily-post rules needs a daily-post prompt (${DAILY_POST_PROMPT_VERSIONS.join(", ")})`,
+      });
+    }
+    if (!p.rubric.dailyPost && dailyPrompt) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["scoring", "promptVersion"],
+        message: `${p.scoring.promptVersion} needs a rubric with daily-post rules`,
+      });
+    }
+    if (p.rubric.dailyPost && !p.rubric.ticker) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["rubric", "ticker"],
+        message: "a rubric with daily-post rules must name the coin's ticker",
+      });
+    }
+    if (p.rubric.dailyPost && !p.copy) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["copy"],
+        message: "a rubric with daily-post rules needs the copy rule (copies score zero)",
+      });
+    }
   });
 export type RewardConfigPayload = z.infer<typeof RewardConfigPayload>;
 
@@ -112,10 +148,13 @@ export interface RewardPolicyOverrides {
   copy?: boolean;
 }
 
-function currentPromptPin(): RewardConfigPayload["scoring"] {
-  const hash = promptTemplateHash(REWARD_PROMPT_VERSION);
-  if (!hash) throw new Error(`reward: prompt ${REWARD_PROMPT_VERSION} is not registered`);
-  return { promptVersion: REWARD_PROMPT_VERSION, promptTemplateHash: hash };
+// A rubric with daily-post rules pins the prompt that knows them; every other rubric keeps the
+// current reward prompt, so its payload and digest are unchanged.
+export function currentPromptPin(rubric: Rubric): RewardConfigPayload["scoring"] {
+  const version = rubric.dailyPost ? DAILY_POST_PROMPT_VERSION : REWARD_PROMPT_VERSION;
+  const hash = promptTemplateHash(version);
+  if (!hash) throw new Error(`reward: prompt ${version} is not registered`);
+  return { promptVersion: version, promptTemplateHash: hash };
 }
 
 export function buildRewardConfigPayload(
@@ -125,7 +164,7 @@ export function buildRewardConfigPayload(
   return RewardConfigPayload.parse({
     version: 2,
     rubric,
-    scoring: currentPromptPin(),
+    scoring: currentPromptPin(rubric),
     epoch: { ...DEFAULT_REWARD_POLICY.epoch, ...overrides.epoch },
     timing: {
       fullCreditUntilMs: rubric.timing.fullUntil * MINUTE_MS,

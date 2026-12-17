@@ -34,6 +34,8 @@ export interface DistributionEpochEvidence {
   volumeLamports: bigint | null;
   rulesTestId: string;
   hold: EpochAuditManifest["settlement"]["hold"];
+  // The epoch's pinned rubric's per-member cap, committed by configHash; absent, P10's cap.
+  memberCapBps?: bigint;
 }
 
 export interface DistributionLeaf {
@@ -114,6 +116,7 @@ export function assembleDistribution(input: {
         payable: m.settlement.status === "payable",
         wallet: m.wallet,
       })),
+    ...(e.memberCapBps !== undefined && { memberCapBps: e.memberCapBps }),
   }));
   const d = buildDistribution(pending);
   if (fingerprint(d) !== fingerprint(given)) {

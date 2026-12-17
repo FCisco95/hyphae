@@ -62,6 +62,8 @@ export async function seedReadyEpoch(
     // Pins reward-eval/1 and amends the epoch to reward-eval/2 from minute 25 or 26, so the floor
     // and unsigned contributions are judged under the amendment.
     amended?: boolean;
+    // Pins MYCEL 1.2.0 with a per-member cap (the cap 1.4.0 pins), still under 1.2.0's rules test.
+    memberCapBps?: 1000;
   },
 ): Promise<ReadySeed> {
   const t0 = new Date(Math.floor((opts.now.getTime() - 8 * DAY) / 1000) * 1000);
@@ -144,7 +146,9 @@ export async function seedReadyEpoch(
               promptTemplateHash: promptTemplateHash("reward-eval/1") as string,
             },
           }
-        : buildRewardConfigPayload(rubric),
+        : opts.memberCapBps
+          ? buildRewardConfigPayload({ ...rubric, memberCapBps: opts.memberCapBps })
+          : buildRewardConfigPayload(rubric),
       opensAt: t0,
       proposedBy: "script:ready-seed",
     },

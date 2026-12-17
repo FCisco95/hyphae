@@ -286,6 +286,29 @@ describe("publication of a ready epoch", () => {
     );
   });
 
+  it("caps every payable member at the pinned rubric's 10% and leaves the excess in the pot", async () => {
+    const seed = await seedReadyEpoch(t.db, { now: NOW, memberCapBps: 1000 });
+    const publication = await buildPublication(
+      t.db,
+      { communityId: seed.communityId, epochId: seed.epochId },
+      { grossLamports: GROSS, ...SETTINGS },
+    );
+    if (publication.status !== "ready") throw new Error(`not ready: ${publication.blockers}`);
+    const a = publication.allocation;
+    expect(a.capBps).toBe(1000n);
+    expect(a.capLamports).toBe((a.netLamports * 1000n) / 10_000n);
+    expect(a.members.filter((m) => m.amountLamports > 0n)).toHaveLength(3);
+    for (const m of a.members) expect(m.amountLamports <= a.capLamports).toBe(true);
+    // Three members at most 10% each: at least 70% of the net stays in the vault.
+    expect(a.allocatedLamports).toBeLessThanOrEqual((a.netLamports * 3000n) / 10_000n);
+    expect(a.capRemainderLamports).toBeGreaterThanOrEqual((a.netLamports * 7000n) / 10_000n - 3n);
+    expect(publication.audit.settlement).toMatchObject({ cap_bps: "1000" });
+    // The same rows under the P10 cap pay what the vector says, so only the pinned cap changed it.
+    const { publication: uncapped } = await ready();
+    expect(uncapped.audit.settlement).toMatchObject({ cap_bps: seededVector.cap_bps ?? "2500" });
+    expect(uncapped.allocation.allocatedLamports).toBeGreaterThan(a.allocatedLamports);
+  });
+
   it("builds the same bytes from the same rows", async () => {
     const { seed, publication } = await ready();
     const again = await buildPublication(

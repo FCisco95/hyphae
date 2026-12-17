@@ -82,6 +82,8 @@ interface GateBase {
   closesAt: Date;
   // In member id order.
   members: MemberVerdict[];
+  // The pinned rubric's per-member cap (MYCEL 1.4.0 on, daily posts); absent, P10's cap applies.
+  memberCapBps?: bigint;
 }
 
 // The frozen snapshot a ready verdict was judged on, times in A3's microsecond form.
@@ -118,6 +120,8 @@ type SnapshotMember = typeof rewardSnapshotMembers.$inferSelect;
 
 export interface PayTerms {
   hold: HoldRequirement;
+  // The pinned rubric's per-member cap in basis points; undefined: P10's cap.
+  memberCapBps: bigint | undefined;
   published: boolean;
   // At or after the community's first paid epoch.
   paidEpoch: boolean;
@@ -129,11 +133,17 @@ export interface PayTerms {
 export function payTerms(
   epoch: Pick<Epoch, "index" | "status" | "root">,
   community: Pick<Community, "mint" | "firstPaidEpoch">,
-  rubric: { community: string; version: string; minHoldUnits: string },
+  rubric: {
+    community: string;
+    version: string;
+    minHoldUnits: string;
+    memberCapBps?: number | undefined;
+  },
   tests?: readonly RulesTest[],
 ): PayTerms {
   return {
     hold: { mint: community.mint, thresholdRaw: BigInt(rubric.minHoldUnits) },
+    memberCapBps: rubric.memberCapBps === undefined ? undefined : BigInt(rubric.memberCapBps),
     published: epoch.status === "published" || epoch.root !== null,
     paidEpoch: community.firstPaidEpoch !== null && epoch.index >= community.firstPaidEpoch,
     test: rulesTestFor(rubric, tests),
@@ -241,7 +251,7 @@ export async function payoutGateIn(
   const { epoch, community } = row;
   const blocked = (
     blockers: Blocker[],
-    found: { testId?: string; hold?: HoldRequirement } = {},
+    found: { testId?: string; hold?: HoldRequirement; memberCapBps?: bigint } = {},
     members: MemberVerdict[] = [],
     snapshot?: JudgedSnapshot,
   ): PayoutGate => ({
@@ -252,6 +262,7 @@ export async function payoutGateIn(
     testId: found.testId ?? null,
     hold: found.hold ?? null,
     members,
+    ...(found.memberCapBps !== undefined && { memberCapBps: found.memberCapBps }),
     ...(snapshot && { snapshot }),
   });
 
@@ -274,7 +285,11 @@ export async function payoutGateIn(
   if (!terms.paidEpoch) return blocked(["before_first_paid_epoch"], { hold });
   const { test } = terms;
   if (!test) return blocked(["no_rules_test_defined"], { hold });
-  const found = { testId: test.id, hold };
+  const found = {
+    testId: test.id,
+    hold,
+    ...(terms.memberCapBps !== undefined && { memberCapBps: terms.memberCapBps }),
+  };
   const judged = await consistentSnapshot(tx, epoch, frozen.snapshot);
   if (!judged) return blocked(["snapshot_mismatch"], found);
 

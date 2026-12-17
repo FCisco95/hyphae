@@ -208,6 +208,39 @@ describe("assembleDistribution (B10, B11)", () => {
   });
 });
 
+describe("a pinned per-member cap (MYCEL 1.4.0)", () => {
+  const capped = weeks.map((w) => ({ ...w, memberCapBps: 1000n }));
+  const build = (withCap: boolean) => {
+    const distribution = buildDistribution(capped);
+    const epochs = evidence(distribution).map((e) => (withCap ? { ...e, memberCapBps: 1000n } : e));
+    return assembleDistribution({
+      network: "solana:mainnet",
+      programId: PROGRAM,
+      communityId: uuid(900),
+      mint: MINT,
+      feeRecipient: wallet(250),
+      policy,
+      volumeLamports: 100n * SOL,
+      distribution,
+      epochs,
+    });
+  };
+
+  it("rebuilds each week with its own cap and records it in the audit", () => {
+    const a = build(true);
+    const slices = a.audit.epochs.filter((e) => e.merged_into === null);
+    expect(slices.map((e) => e.cap_bps)).toEqual(["1000", "1000"]);
+    const uncapped = assemble();
+    expect(BigInt(a.audit.settlement.allocated_lamports)).toBeLessThan(
+      BigInt(uncapped.audit.settlement.allocated_lamports),
+    );
+  });
+
+  it("refuses capped shares whose evidence does not carry the cap", () => {
+    expect(() => build(false)).toThrow(/does not follow from its evidence/);
+  });
+});
+
 describe("DistributionAuditManifest and MemberDistributionManifest", () => {
   const audit = () => structuredClone(assemble().audit);
 

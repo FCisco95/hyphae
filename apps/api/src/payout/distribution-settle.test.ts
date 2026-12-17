@@ -153,6 +153,31 @@ describe("settleCommunity: one epoch", () => {
     );
   });
 
+  it("pays an epoch pinned to a 10% member cap exactly as its single-epoch allocation does", async () => {
+    const chainAddress = randomAddress();
+    const seed = await seedReadyEpoch(t.db, { now: NOW, chainAddress, memberCapBps: 1000 });
+    await policyFor(seed.communityId);
+    const fake = fakeChain({ community: chainAddress, free: 2n * SOL });
+    const single = await buildPublication(
+      t.db,
+      { communityId: seed.communityId, epochId: seed.epochId },
+      { ...SETTINGS, grossLamports: 2n * SOL },
+    );
+    if (single.status !== "ready") throw new Error("not ready");
+    expect(single.allocation.capBps).toBe(1000n);
+
+    const out = published(await settle(fake.chain, seed.communityId));
+    expect(fake.calls.publish[0]).toMatchObject({
+      allocatedLamports: single.allocation.allocatedLamports,
+    });
+    const amountByWallet = (rows: { wallet: string; amountLamports: bigint }[]) =>
+      new Map(rows.map((l) => [l.wallet, l.amountLamports]));
+    expect(amountByWallet(await leafRows(seed.epochId))).toEqual(amountByWallet(single.leaves));
+    const { publication } = await intentOf(seed.epochId);
+    expect(publication?.auditManifest as string).toContain('"cap_bps":"1000"');
+    expect(out.auditHash).toBe(publication?.auditHash);
+  });
+
   it("rolls over an epoch below the threshold: a decision row, and nothing sent", async () => {
     const { seed, chainAddress, input } = await ready();
     await policyFor(seed.communityId);
