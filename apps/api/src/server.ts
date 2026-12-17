@@ -15,12 +15,14 @@ import { env } from "./env.js";
 import { settlementReader } from "./http/chain-reader.js";
 import { docsRoutes } from "./http/docs.js";
 import { readRoutes } from "./http/routes.js";
+import { dailyPostService } from "./integrations/daily-posts.js";
 import { organicKey } from "./integrations/hmac.js";
 import { postRaid } from "./integrations/raids.js";
 import { integrationRoutes } from "./integrations/routes.js";
 import { memberRulesTest } from "./integrations/rules-test.js";
 import { telegramRaidDeps } from "./integrations/telegram.js";
 import { startQueue } from "./jobs/queue.js";
+import { sendEvaluation } from "./jobs/reward-send.js";
 import { telegramLinkedNotifier } from "./link/notify.js";
 import { assertProofConfig, proofConfig } from "./link/proof-config.js";
 import { linkRoutes } from "./link/routes.js";
@@ -111,6 +113,10 @@ app.route(
     key: organicKey(env.ORGANIC_HMAC_KEY_ID, env.ORGANIC_HMAC_KEY),
     postRaid: (mint, keyId, request) => postRaid(raidDeps, mint, keyId, request),
     memberRulesTest: (mint, wallet) => memberRulesTest(db, mint, wallet),
+    dailyPosts:
+      env.DAILY_POSTS_ENABLED === "on"
+        ? dailyPostService(db, { queue: (job, startAfter) => sendEvaluation(job, startAfter) })
+        : null,
   }),
 );
 app.route(

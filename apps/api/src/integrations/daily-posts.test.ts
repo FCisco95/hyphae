@@ -1,0 +1,260 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { RubricSchema } from "@hyphae/core";
+import { dailyPosts } from "@hyphae/db";
+import { eq } from "drizzle-orm";
+import { Hono } from "hono";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { buildRewardConfigPayload } from "../rewards/config.js";
+import type { EvaluationTarget } from "../rewards/evaluation.js";
+import { createTestDb, seedRewardLane, T0 } from "../rewards/test-db.js";
+import { type DailyPostService, dailyPostService } from "./daily-posts.js";
+import {
+  DailyPostAcceptedSchema,
+  DailyPostReachAnswerSchema,
+  DailyPostStatusSchema,
+} from "./daily-posts-contract.js";
+import { organicSignature } from "./hmac.js";
+import { integrationRoutes } from "./routes.js";
+
+const KEY = { id: "organic-test", secret: "k".repeat(48) };
+const NOW = new Date(T0.getTime() + 2 * 3_600_000);
+const daily = RubricSchema.parse(
+  JSON.parse(
+    readFileSync(new URL("../../../../docs/rubrics/mycel-1.4.0.json", import.meta.url), "utf8"),
+  ),
+);
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
+let lane: Awaited<ReturnType<typeof seedRewardLane>>;
+beforeAll(async () => {
+  t = await createTestDb();
+  lane = await seedRewardLane(t.db, buildRewardConfigPayload(daily, { copy: true }));
+});
+afterAll(async () => t.close());
+
+let queued: { job: { communityId: string; target: EvaluationTarget }; startAfter: number }[];
+let failQueue = false;
+beforeEach(() => {
+  queued = [];
+  failQueue = false;
+});
+
+const service = () =>
+  dailyPostService(t.db, {
+    clock: async () => NOW,
+    queue: async (job, startAfter) => {
+      if (failQueue) throw new Error("queue down");
+      queued.push({ job, startAfter });
+    },
+  });
+
+function app(dailyPostsDeps: DailyPostService | null = service(), key: typeof KEY | null = KEY) {
+  return new Hono().route(
+    "/v1/integrations",
+    integrationRoutes({
+      key,
+      postRaid: async () => ({ status: 503, error: "unavailable" }),
+      memberRulesTest: async () => null,
+      dailyPosts: dailyPostsDeps,
+      now: () => NOW.getTime(),
+    }),
+  );
+}
+
+const X_EPOCH = 1_288_834_974_657n;
+let seq = 0;
+function request(over: Record<string, unknown> = {}) {
+  seq += 1;
+  const posted = NOW.getTime() - 30 * 60_000;
+  return {
+    idempotency_key: randomUUID(),
+    organic_user_id: randomUUID(),
+    local_date: new Date(posted).toISOString().slice(0, 10),
+    x_post_id: (((BigInt(posted) - X_EPOCH) << 22n) + BigInt(seq)).toString(),
+    x_author_id: `${1_700_000_000_000_000_000n + BigInt(seq)}`,
+    x_handle: `poster_${seq}`,
+    text: `Week ${seq} on $MYCEL: I tested the payout page and wrote down what confused me.`,
+    posted_at: new Date(posted).toISOString(),
+    ...over,
+  };
+}
+
+const base = "/v1/integrations/communities";
+function call(
+  method: "GET" | "POST",
+  path: string,
+  payload?: unknown,
+  opts: { app?: Hono; raw?: string; sign?: boolean; ts?: number } = {},
+) {
+  const raw = opts.raw ?? (payload === undefined ? "" : JSON.stringify(payload));
+  const ts = String(Math.floor((opts.ts ?? NOW.getTime()) / 1000));
+  const signPath = path.split("?")[0] as string;
+  const sig = organicSignature(KEY.secret, method, signPath, ts, raw);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (opts.sign !== false)
+    headers.authorization = `Organic-HMAC keyId=${KEY.id}, ts=${ts}, sig=${sig}`;
+  return (opts.app ?? app()).request(path, {
+    method,
+    headers,
+    ...(method === "POST" ? { body: raw } : {}),
+  });
+}
+const postPath = (mint: string) => `${base}/${mint}/daily-posts`;
+
+describe("the daily-post routes with the switch off", () => {
+  it("answer 404 not_enabled for every route, signed or not, before anything else", async () => {
+    const off = app(null);
+    const id = randomUUID();
+    for (const [method, path, payload] of [
+      ["POST", postPath(lane.community.mint), request()],
+      ["POST", `${postPath(lane.community.mint)}/${id}/reach`, {}],
+      ["GET", `${postPath(lane.community.mint)}/${id}`, undefined],
+      ["POST", postPath("not a mint!"), { junk: true }],
+    ] as const) {
+      for (const sign of [true, false]) {
+        const r = await call(method, path, payload, { app: off, sign });
+        expect(r.status, `${method} ${path}`).toBe(404);
+        expect(await r.json()).toEqual({ error: "not_enabled" });
+      }
+    }
+    // Even a body over the limit: the switch answers first.
+    const big = await call("POST", postPath(lane.community.mint), undefined, {
+      app: off,
+      raw: "x".repeat(20 * 1024),
+    });
+    expect(big.status).toBe(404);
+  });
+});
+
+describe("the daily-post routes with the switch on", () => {
+  it("admits a signed post, queues its evaluation for after the reach window, and answers 201", async () => {
+    const r = await call("POST", postPath(lane.community.mint), request());
+    expect(r.status).toBe(201);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    const body = DailyPostAcceptedSchema.parse(await r.json());
+    expect(queued).toEqual([
+      {
+        job: { communityId: lane.community.id, target: { contributionId: body.contribution_id } },
+        startAfter: 86_400,
+      },
+    ]);
+    // The answer holds across a replay, which queues nothing.
+    const [row] = await t.db
+      .select()
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, body.contribution_id));
+    expect(row?.response).toEqual(body);
+  });
+
+  it("still answers 201 when the queue insert fails: the recovery sweep re-sends it", async () => {
+    failQueue = true;
+    const r = await call("POST", postPath(lane.community.mint), request());
+    expect(r.status).toBe(201);
+  });
+
+  it("replays the first answer for the same request and refuses another body under its key", async () => {
+    const req = request();
+    const first = await (await call("POST", postPath(lane.community.mint), req)).json();
+    queued = [];
+    const again = await call("POST", postPath(lane.community.mint), req);
+    expect(again.status).toBe(201);
+    expect(await again.json()).toEqual(first);
+    expect(queued).toEqual([]);
+    const other = await call("POST", postPath(lane.community.mint), { ...req, x_handle: "other" });
+    expect(other.status).toBe(409);
+    expect(await other.json()).toEqual({ error: "idempotency_conflict" });
+  });
+
+  it("checks the signature before any parameter", async () => {
+    const unsigned = await call("POST", postPath("not a mint!"), { junk: true }, { sign: false });
+    expect(unsigned.status).toBe(401);
+    expect(await unsigned.json()).toEqual({ error: "unauthorized" });
+    const stale = await call("POST", postPath(lane.community.mint), request(), {
+      ts: NOW.getTime() - 120_000,
+    });
+    expect(stale.status).toBe(401);
+    expect(await stale.json()).toEqual({ error: "stale_request" });
+    const noKey = await call("POST", postPath(lane.community.mint), request(), {
+      app: app(service(), null),
+    });
+    expect(noKey.status).toBe(503);
+    expect(await noKey.json()).toEqual({ error: "not_configured" });
+  });
+
+  it("refuses a malformed request with 400 and an oversized body with 413", async () => {
+    const mint = lane.community.mint;
+    const cases: [string, string | undefined, unknown][] = [
+      [postPath(mint), undefined, { ...request(), extra: 1 }],
+      [postPath(mint), undefined, { ...request(), x_post_id: 2133494911 }],
+      [postPath(mint), "{not json", undefined],
+      [`${postPath(mint)}?x=1`, undefined, request()],
+      [postPath("bad-mint"), undefined, request()],
+      [`${postPath(mint)}/not-a-uuid/reach`, undefined, { impressions: 1 }],
+    ];
+    for (const [path, raw, payload] of cases) {
+      const r = await call("POST", path, payload, raw === undefined ? {} : { raw });
+      expect(r.status, path).toBe(400);
+      expect(await r.json()).toEqual({ error: "bad_request" });
+    }
+    const big = await call("POST", postPath(mint), undefined, { raw: "x".repeat(17 * 1024) });
+    expect(big.status).toBe(413);
+  });
+
+  it("answers 403 for an unregistered community and passes the service's refusals through", async () => {
+    const r = await call("POST", postPath("UnknownMint1"), request());
+    expect(r.status).toBe(403);
+    expect(await r.json()).toEqual({ error: "community_not_registered" });
+    const noTicker = await call(
+      "POST",
+      postPath(lane.community.mint),
+      request({ text: "Tested the payout page tonight." }),
+    );
+    expect(noTicker.status).toBe(400);
+    expect(await noTicker.json()).toEqual({ error: "no_ticker" });
+  });
+
+  it("adds reach and reads the score state", async () => {
+    const created = DailyPostAcceptedSchema.parse(
+      await (await call("POST", postPath(lane.community.mint), request())).json(),
+    );
+    const at = `${postPath(lane.community.mint)}/${created.contribution_id}`;
+    const reach = await call("POST", `${at}/reach`, {
+      impressions: 1250,
+      likes: 4,
+      reposts: 1,
+      replies: 2,
+      measured_at: new Date(NOW.getTime() - 60_000).toISOString(),
+    });
+    expect(reach.status).toBe(200);
+    expect(DailyPostReachAnswerSchema.parse(await reach.json())).toEqual({
+      contribution_id: created.contribution_id,
+      state: "pending",
+      before_score: true,
+    });
+    const read = await call("GET", at);
+    expect(read.status).toBe(200);
+    const status = DailyPostStatusSchema.parse(await read.json());
+    expect(status).toMatchObject({
+      contribution_id: created.contribution_id,
+      state: "pending",
+      reach: { impressions: 1250 },
+      score: null,
+    });
+    const missing = await call("GET", `${postPath(lane.community.mint)}/${randomUUID()}`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "not_found" });
+  });
+
+  it("limits each key to 60 in a burst across the three routes", async () => {
+    const limited = app();
+    const path = `${postPath(lane.community.mint)}/${randomUUID()}`;
+    for (let i = 0; i < 60; i++) {
+      expect((await call("GET", path, undefined, { app: limited })).status).toBe(404);
+    }
+    const over = await call("GET", path, undefined, { app: limited });
+    expect(over.status).toBe(429);
+    expect(over.headers.get("retry-after")).toBe("1");
+    expect(await over.json()).toEqual({ error: "unavailable" });
+  });
+});

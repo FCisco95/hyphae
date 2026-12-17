@@ -1,4 +1,5 @@
 import {
+  contributions,
   type Db,
   epochs,
   rewardConfigs,
@@ -63,6 +64,9 @@ export async function strandedWork(
       and(
         gt(epochs.closesAt, input.now),
         lte(rewardIntakes.acceptedAt, settled),
+        // A daily post is not stranded before its reach window ends (intake.ts, scoreAfter): its
+        // delayed job is still waiting.
+        sql`coalesce((${rewardIntakes.capture} ->> 'scoreAfter')::timestamptz, ${rewardIntakes.acceptedAt}) <= ${settled.toISOString()}::timestamptz`,
         // Every decision descends from a live quality dispatch or a live new-work nomination,
         // so these two checks also exclude decided work.
         notExists(
@@ -176,6 +180,18 @@ export async function strandedWork(
         gt(rewardDecisions.acceptedAt, new Date(input.now.getTime() - NOTIFY_WINDOW_MS)),
         notExists(
           db.select({ one }).from(successor).where(eq(successor.predecessorId, rewardDecisions.id)),
+        ),
+        // A daily post Organic sent has no Telegram message to answer: Organic reads its score.
+        notExists(
+          db
+            .select({ one })
+            .from(contributions)
+            .where(
+              and(
+                eq(contributions.id, rewardDecisions.contributionId),
+                isNull(contributions.telegramMessageId),
+              ),
+            ),
         ),
       ),
     );

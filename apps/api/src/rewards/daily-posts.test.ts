@@ -1,0 +1,630 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { canonicalJson, type Prompt, RubricSchema } from "@hyphae/core";
+import {
+  contributions,
+  dailyPostReach,
+  dailyPosts,
+  members,
+  organicMembers,
+  rewardDecisions,
+  rewardIntakes,
+  tasks,
+} from "@hyphae/db";
+import { asc, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  type DailyPostRequest,
+  DailyPostStatusSchema,
+} from "../integrations/daily-posts-contract.js";
+import { sha256Hex } from "../integrations/hmac.js";
+import { activeRaids } from "../raid-alerts/alerts.js";
+import { buildRewardConfigPayload, type Clock, setRewardIntakePaused } from "./config.js";
+import {
+  addDailyPostReach,
+  admitDailyPost,
+  DAILY_TASK_BRIEF,
+  type DailyPostAdmission,
+  dailyPostStatus,
+  reachLine,
+  scoreAfterFor,
+  usOf,
+  withReach,
+} from "./daily-posts.js";
+import { beginDispatch, runEvaluation } from "./evaluation.js";
+import { admitContribution } from "./intake.js";
+import { strandedWork } from "./recovery.js";
+import { createTestDb, rubric as plainRubric, seedRewardLane, T0 } from "./test-db.js";
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
+
+const daily = RubricSchema.parse(
+  JSON.parse(
+    readFileSync(new URL("../../../../docs/rubrics/mycel-1.4.0.json", import.meta.url), "utf8"),
+  ),
+);
+const dailyPayload = buildRewardConfigPayload(daily, { copy: true });
+const rules =
+  daily.dailyPost ??
+  (() => {
+    throw new Error("1.4.0 has daily-post rules");
+  })();
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
+beforeAll(async () => {
+  t = await createTestDb();
+});
+afterAll(async () => t.close());
+
+const clockAt =
+  (ms: number): Clock =>
+  async () =>
+    new Date(T0.getTime() + ms);
+
+// An X status id whose snowflake time is T0 + ms.
+let xSeq = 0;
+const xIdAt = (ms: number) => {
+  xSeq += 1;
+  return (((BigInt(T0.getTime() + ms) - 1_288_834_974_657n) << 22n) + BigInt(xSeq)).toString();
+};
+
+let authorSeq = 0;
+function request(postedMs: number, over: Partial<DailyPostRequest> = {}): DailyPostRequest {
+  authorSeq += 1;
+  return {
+    idempotency_key: randomUUID(),
+    organic_user_id: randomUUID(),
+    local_date: new Date(T0.getTime() + postedMs).toISOString().slice(0, 10),
+    x_post_id: xIdAt(postedMs),
+    x_author_id: `${1_690_000_000_000_000_000n + BigInt(authorSeq)}`,
+    x_handle: `member_${authorSeq}`,
+    text: `Day ${authorSeq} on $MYCEL: tested the claim page on mobile and filed what I found.`,
+    posted_at: new Date(T0.getTime() + postedMs).toISOString(),
+    ...over,
+  };
+}
+
+const quality = (score: number, flags: string[] = []) => ({
+  score,
+  rubricHits: [{ key: "context_fit", met: true, note: "specific" }],
+  flags,
+  aiSlop: { patterns: [], templateRhythm: false },
+  reasoning: "Real work on the coin, in the member's own words.",
+});
+
+function model(score = 82, flags: string[] = []) {
+  const prompts: Prompt[] = [];
+  return {
+    prompts,
+    call: async (prompt: Prompt) => {
+      prompts.push(prompt);
+      return { output: quality(score, flags), latencyMs: 5, costMicroUsd: 100 };
+    },
+  };
+}
+
+async function lane(payload = dailyPayload) {
+  const s = await seedRewardLane(t.db, payload);
+  const admit = (req: DailyPostRequest, atMs: number) =>
+    admitDailyPost(
+      t.db,
+      {
+        communityId: s.community.id,
+        keyId: "organic-test",
+        request: req,
+        requestHash: sha256Hex(canonicalJson(req)),
+      },
+      { clock: clockAt(atMs) },
+    );
+  const evaluate = (contributionId: string, atMs: number, m = model()) =>
+    runEvaluation(
+      t.db,
+      { communityId: s.community.id, target: { contributionId } },
+      { model: "test:fake", call: m.call, horizonMs: 5 * MIN, clock: clockAt(atMs) },
+    );
+  const reach = (contributionId: string, atMs: number, impressions: number, measuredMs: number) =>
+    addDailyPostReach(
+      t.db,
+      {
+        communityId: s.community.id,
+        contributionId,
+        snapshot: {
+          impressions,
+          likes: 3,
+          reposts: 1,
+          replies: 2,
+          measured_at: new Date(T0.getTime() + measuredMs).toISOString(),
+        },
+      },
+      { clock: clockAt(atMs) },
+    );
+  const status = (contributionId: string, atMs: number) =>
+    dailyPostStatus(
+      t.db,
+      { communityId: s.community.id, contributionId },
+      { clock: clockAt(atMs) },
+    );
+  return { ...s, admit, evaluate, reach, status };
+}
+
+const admitted = (r: DailyPostAdmission) => {
+  if (r.status !== 201) throw new Error(`not admitted: ${JSON.stringify(r)}`);
+  return r;
+};
+
+describe("scoreAfterFor", () => {
+  it("waits a day, or until two hours before the close, never before admission", () => {
+    const closes = new Date(T0.getTime() + WEEK);
+    const at = (ms: number) => new Date(T0.getTime() + ms);
+    expect(scoreAfterFor(at(HOUR), closes, rules)).toEqual(at(HOUR + DAY));
+    expect(scoreAfterFor(at(WEEK - DAY), closes, rules)).toEqual(at(WEEK - 2 * HOUR));
+    expect(scoreAfterFor(at(WEEK - HOUR), closes, rules)).toEqual(at(WEEK - HOUR));
+  });
+});
+
+describe("withReach and reachLine", () => {
+  it("folds the reach bonus into the multiplier exactly, and leaves others alone", () => {
+    expect(withReach(10_000, null)).toBe(10_000);
+    expect(withReach(10_000, { bps: 20_388n, snapshot: null })).toBe(20_388);
+    expect(withReach(30_000, { bps: 20_388n, snapshot: null })).toBe(61_164);
+    expect(withReach(15_000, { bps: 11_111n, snapshot: null })).toBe(16_666);
+  });
+  it("tells the member what reach did", () => {
+    expect(reachLine({ bps: 10_000n, snapshot: null })).toMatch(/no view count.*\(x1\)/);
+    expect(
+      reachLine({
+        bps: 20_388n,
+        snapshot: { impressions: 1250n, measuredAt: new Date("2026-10-01T20:00:00Z") },
+      }),
+    ).toBe("Reach: 1,250 views (measured 2026-10-01T20:00:00.000Z): x2.0388.");
+  });
+});
+
+describe("admitDailyPost", () => {
+  it("admits a taskless post into the open week, with a member known only by Organic", async () => {
+    const s = await lane();
+    const req = request(HOUR, {
+      reach: {
+        impressions: 40,
+        likes: 3,
+        reposts: 0,
+        replies: 1,
+        measured_at: new Date(T0.getTime() + HOUR + MIN).toISOString(),
+      },
+    });
+    const r = admitted(await s.admit(req, HOUR + 2 * MIN));
+    expect(r.body).toMatchObject({
+      state: "pending",
+      epoch_index: 1,
+      scores_after: usOf(new Date(T0.getTime() + HOUR + 2 * MIN + DAY)),
+    });
+    expect(r.intake?.taskId).toBeNull();
+    expect(r.intake?.capture).toMatchObject({
+      source: "organic_x_api",
+      limitations: ["text_only"],
+      scoreAfter: new Date(T0.getTime() + HOUR + 2 * MIN + DAY).toISOString(),
+    });
+    const [c] = await t.db
+      .select()
+      .from(contributions)
+      .where(eq(contributions.id, r.body.contribution_id));
+    expect(c).toMatchObject({
+      kind: "post",
+      taskId: null,
+      telegramMessageId: null,
+      url: `https://x.com/${req.x_handle}/status/${req.x_post_id}`,
+      text: req.text,
+    });
+    const [m] = await t.db
+      .select()
+      .from(members)
+      .where(eq(members.id, c?.memberId ?? ""));
+    expect(m).toMatchObject({ telegramUserId: null, wallet: null });
+    const [link] = await t.db
+      .select()
+      .from(organicMembers)
+      .where(eq(organicMembers.memberId, m?.id ?? ""));
+    expect(link).toMatchObject({ organicUserId: req.organic_user_id, communityId: s.community.id });
+    const [task] = await t.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, r.body.task_id ?? ""));
+    expect(task).toMatchObject({
+      kind: "open",
+      status: "open",
+      brief: DAILY_TASK_BRIEF,
+      targetUrl: null,
+      opensAt: T0,
+      closesAt: new Date(T0.getTime() + DAY),
+    });
+    const [post] = await t.db
+      .select()
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+    expect(post).toMatchObject({ keyId: "organic-test", xPostId: req.x_post_id, response: r.body });
+    const snapshots = await t.db
+      .select()
+      .from(dailyPostReach)
+      .where(eq(dailyPostReach.dailyPostId, post?.id ?? ""));
+    expect(snapshots).toMatchObject([{ impressions: 40n, beforeScore: true }]);
+  });
+
+  it("answers a replay with the first answer and queues nothing; another body is a conflict", async () => {
+    const s = await lane();
+    const req = request(HOUR);
+    const first = admitted(await s.admit(req, HOUR + MIN));
+    // Days later the same request still gets the first answer, not post_too_old.
+    const again = admitted(await s.admit(req, 3 * DAY));
+    expect(again.body).toEqual(first.body);
+    expect(again.intake).toBeNull();
+    expect(await s.admit({ ...req, text: `${req.text} edited` }, HOUR + 2 * MIN)).toEqual({
+      status: 409,
+      error: "idempotency_conflict",
+    });
+  });
+
+  it("refuses what the request itself contradicts", async () => {
+    const s = await lane();
+    const at = 2 * HOUR;
+    const base = request(HOUR);
+    const refuse = async (req: DailyPostRequest, atMs: number, status: number, error: string) =>
+      expect(await s.admit(req, atMs)).toEqual({ status, error });
+    await refuse(
+      { ...base, text: "Tested the claim page tonight. Filed it." },
+      at,
+      400,
+      "no_ticker",
+    );
+    await refuse({ ...base, text: "Day 3 on $MYCELIUM: tested it." }, at, 400, "no_ticker");
+    await refuse(
+      { ...base, posted_at: new Date(T0.getTime() + HOUR + 6 * MIN).toISOString() },
+      at,
+      400,
+      "posted_at_mismatch",
+    );
+    await refuse(base, HOUR + DAY + MIN, 400, "post_too_old");
+    await refuse(request(3 * HOUR), HOUR, 400, "post_too_old");
+    await refuse({ ...base, local_date: "2026-10-03" }, at, 400, "local_date_mismatch");
+    // The member's own day may be the UTC day before or after.
+    admitted(await s.admit({ ...request(HOUR), local_date: "2026-09-30" }, at));
+    admitted(await s.admit({ ...request(HOUR), local_date: "2026-10-02" }, at));
+  });
+
+  it("refuses a week whose pinned rules do not take daily posts, and nothing is written", async () => {
+    const s = await lane(buildRewardConfigPayload(plainRubric, { copy: true }));
+    const req = request(HOUR);
+    expect(await s.admit(req, 2 * HOUR)).toEqual({ status: 403, error: "daily_posts_not_enabled" });
+    expect(
+      await t.db
+        .select()
+        .from(organicMembers)
+        .where(eq(organicMembers.organicUserId, req.organic_user_id)),
+    ).toEqual([]);
+    expect(await t.db.select().from(tasks).where(eq(tasks.communityId, s.community.id))).toEqual(
+      [],
+    );
+  });
+
+  it("refuses while intake is paused and before the first week opens", async () => {
+    const s = await lane();
+    await setRewardIntakePaused(
+      t.db,
+      { communityId: s.community.id, paused: true },
+      { clock: clockAt(HOUR) },
+    );
+    expect(await s.admit(request(HOUR), 2 * HOUR)).toEqual({ status: 403, error: "intake_paused" });
+    const early = await lane();
+    expect(await early.admit(request(-2 * HOUR), -HOUR)).toEqual({
+      status: 403,
+      error: "not_open",
+    });
+  });
+
+  it("keeps one X account to one member, one post per member and day, and a post once", async () => {
+    const s = await lane();
+    const first = request(HOUR);
+    admitted(await s.admit(first, 2 * HOUR));
+    // Another Organic user with the same X account; the refusal leaves no member behind.
+    const stranger = randomUUID();
+    expect(
+      await s.admit(
+        request(HOUR, { x_author_id: first.x_author_id, organic_user_id: stranger }),
+        2 * HOUR,
+      ),
+    ).toEqual({ status: 409, error: "x_account_taken" });
+    expect(
+      await t.db.select().from(organicMembers).where(eq(organicMembers.organicUserId, stranger)),
+    ).toEqual([]);
+    // The same member's second post of the same local day.
+    expect(
+      await s.admit(
+        request(90 * MIN, {
+          organic_user_id: first.organic_user_id,
+          x_author_id: first.x_author_id,
+          local_date: first.local_date,
+        }),
+        2 * HOUR,
+      ),
+    ).toEqual({ status: 409, error: "daily_limit" });
+    // The same X post under a new key, from another member.
+    expect(
+      await s.admit(
+        request(HOUR, { x_post_id: first.x_post_id, posted_at: first.posted_at }),
+        2 * HOUR,
+      ),
+    ).toEqual({ status: 409, error: "duplicate_post" });
+    // The next day is a new day for the same member.
+    admitted(
+      await s.admit(
+        request(DAY + HOUR, {
+          organic_user_id: first.organic_user_id,
+          x_author_id: first.x_author_id,
+        }),
+        DAY + 2 * HOUR,
+      ),
+    );
+  });
+
+  it("admits an X post once whatever the route: a Telegram submission first wins", async () => {
+    const s = await lane();
+    const req = request(HOUR);
+    const viaTelegram = await admitContribution(
+      t.db,
+      {
+        communityId: s.community.id,
+        memberId: s.member.id,
+        contribution: {
+          kind: "post",
+          url: `https://x.com/${req.x_handle}/status/${req.x_post_id}`,
+          text: req.text,
+          oembed: null,
+          telegramMessageId: 77,
+        },
+        artifactKey: `x:status:${req.x_post_id}`,
+        idempotencyKey: `tg:-1:${req.x_post_id}`,
+        capture: { source: "x_oembed", capturedAt: T0.toISOString(), limitations: [] },
+      },
+      { clock: clockAt(90 * MIN) },
+    );
+    expect(viaTelegram.status).toBe("admitted");
+    expect(await s.admit(req, 2 * HOUR)).toEqual({ status: 409, error: "duplicate_post" });
+    expect(
+      await t.db.select().from(dailyPosts).where(eq(dailyPosts.xPostId, req.x_post_id)),
+    ).toEqual([]);
+    // Refused before anything was written: no member, no day task.
+    expect(
+      await t.db
+        .select()
+        .from(organicMembers)
+        .where(eq(organicMembers.organicUserId, req.organic_user_id)),
+    ).toEqual([]);
+    expect(await t.db.select().from(tasks).where(eq(tasks.communityId, s.community.id))).toEqual(
+      [],
+    );
+  });
+
+  it("uses one open task per UTC day, created by that day's first post", async () => {
+    const s = await lane();
+    const a = admitted(await s.admit(request(HOUR), 2 * HOUR));
+    const b = admitted(await s.admit(request(3 * HOUR), 4 * HOUR));
+    const c = admitted(await s.admit(request(DAY + HOUR), DAY + 2 * HOUR));
+    expect(b.body.task_id).toBe(a.body.task_id);
+    expect(c.body.task_id).not.toBe(a.body.task_id);
+    const open = await t.db
+      .select({ opensAt: tasks.opensAt })
+      .from(tasks)
+      .where(eq(tasks.communityId, s.community.id))
+      .orderBy(asc(tasks.opensAt));
+    expect(open).toEqual([{ opensAt: T0 }, { opensAt: new Date(T0.getTime() + DAY) }]);
+  });
+
+  it("scores a post admitted late in the week two hours before the close", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(WEEK - 10 * HOUR), WEEK - 10 * HOUR + MIN));
+    expect(r.body.scores_after).toBe(usOf(new Date(T0.getTime() + WEEK - 2 * HOUR)));
+  });
+});
+
+describe("scoring a daily post", () => {
+  it("waits for the reach window, then scores with no timing decay and the reach bonus", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    expect(await s.reach(id, 5 * HOUR, 300, 5 * HOUR)).toMatchObject({
+      status: 200,
+      body: { state: "pending", before_score: true },
+    });
+    // The latest measured_at counts, not the latest received.
+    expect((await s.reach(id, 20 * HOUR, 1250, 20 * HOUR)).status).toBe(200);
+    expect((await s.reach(id, 21 * HOUR, 900, 10 * HOUR)).status).toBe(200);
+
+    const m = model(82);
+    expect(await s.evaluate(id, 2 * HOUR, m)).toEqual({
+      status: "not_ready",
+      reason: "waiting_for_reach",
+    });
+    expect(m.prompts).toHaveLength(0);
+    const scored = await s.evaluate(id, HOUR + MIN + DAY, m);
+    expect(scored.status).toBe("completed");
+    expect(m.prompts).toHaveLength(1);
+    // No task block: the post is judged on its own (reward-eval/4).
+    expect(m.prompts[0]?.user).not.toContain("<task");
+    expect(m.prompts[0]?.user).toContain('<content kind="post"');
+    const [decision] = await t.db
+      .select()
+      .from(rewardDecisions)
+      .where(eq(rewardDecisions.contributionId, id));
+    expect(decision).toMatchObject({
+      rawQuality: 82,
+      creditedQuality: 82,
+      timingBps: 10_000,
+      multiplierBps: 20_388,
+      pointUnits: 82n * 10_000n * 20_388n,
+      effort: "not_nominated",
+    });
+    expect(decision?.explanation).toMatch(/Reach: 1,250 views .*: x2\.0388\.$/);
+
+    // A snapshot after the score is kept and shown, and changes nothing.
+    expect(await s.reach(id, 2 * DAY, 50_000, 2 * DAY)).toMatchObject({
+      status: 200,
+      body: { state: "scored", before_score: false },
+    });
+    const view = await s.status(id, 2 * DAY + MIN);
+    expect(DailyPostStatusSchema.parse(view)).toEqual(view);
+    expect(view).toMatchObject({
+      state: "scored",
+      reach: { impressions: 50_000 },
+      score: {
+        raw_quality: 82,
+        credited_quality: 82,
+        reach: { impressions: 1250, measured_at: usOf(new Date(T0.getTime() + 20 * HOUR)) },
+        reach_bps: 20_388,
+        point_units: "16718160000",
+        points: "167.1816",
+        counts_this_week: true,
+      },
+    });
+  });
+
+  it("gives no bonus and no penalty without a snapshot", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    await s.evaluate(r.body.contribution_id, HOUR + MIN + DAY, model(75));
+    const view = await s.status(r.body.contribution_id, 2 * DAY);
+    expect(view?.score).toMatchObject({
+      reach: null,
+      reach_bps: 10_000,
+      point_units: (75n * 10_000n * 10_000n).toString(),
+    });
+    expect(view?.score?.explanation).toMatch(/no view count before the score, so no reach bonus/);
+  });
+
+  it("scores price hype to zero whatever its reach", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    await s.reach(r.body.contribution_id, 2 * HOUR, 100_000, 2 * HOUR);
+    await s.evaluate(r.body.contribution_id, HOUR + MIN + DAY, model(70, ["guideline_breach"]));
+    const view = await s.status(r.body.contribution_id, 2 * DAY);
+    expect(view?.score).toMatchObject({ credited_quality: 0, reach_bps: 30_000, points: "0" });
+  });
+
+  it("zeroes a copy of an earlier daily post that earned (the copy rule)", async () => {
+    const s = await lane();
+    const text = "Day 9 on $MYCEL: rewrote the claim guide in Portuguese and two people used it.";
+    const first = admitted(await s.admit(request(HOUR, { text }), HOUR + MIN));
+    const copy = admitted(await s.admit(request(2 * HOUR, { text }), 2 * HOUR + MIN));
+    await s.evaluate(first.body.contribution_id, HOUR + MIN + DAY, model(80));
+    await s.evaluate(copy.body.contribution_id, 2 * HOUR + MIN + DAY, model(80));
+    expect((await s.status(first.body.contribution_id, 2 * DAY))?.score?.points).toBe("80");
+    const copied = await s.status(copy.body.contribution_id, 2 * DAY);
+    expect(copied?.score).toMatchObject({ points: "0", flags: expect.arrayContaining(["spam"]) });
+    expect(copied?.score?.explanation).toMatch(/^Correction: Copy:/);
+  });
+
+  it("reports a post the week closed on before its score as unscored", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(WEEK - HOUR - MIN), WEEK - HOUR));
+    expect((await s.status(r.body.contribution_id, WEEK - MIN))?.state).toBe("pending");
+    const after = await s.status(r.body.contribution_id, WEEK + MIN);
+    expect(after).toMatchObject({ state: "unscored", score: null, epoch_index: 1 });
+  });
+
+  it("leaves every other contribution exactly as before: no wait, no reach", async () => {
+    const s = await lane();
+    const intake = await s.admitOne();
+    const begun = await beginDispatch(
+      t.db,
+      {
+        communityId: s.community.id,
+        target: { contributionId: intake.contributionId },
+        model: "m",
+      },
+      { clock: clockAt(2 * MIN) },
+    );
+    expect(begun.status).toBe("begun");
+  });
+});
+
+describe("reach snapshots", () => {
+  it("is idempotent per measured_at, refuses other numbers for it, and checks its own time", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    expect((await s.reach(id, 3 * HOUR, 100, 3 * HOUR)).status).toBe(200);
+    expect(await s.reach(id, 4 * HOUR, 100, 3 * HOUR)).toMatchObject({
+      status: 200,
+      body: { before_score: true },
+    });
+    expect(await s.reach(id, 4 * HOUR, 101, 3 * HOUR)).toEqual({
+      status: 409,
+      error: "reach_conflict",
+    });
+    // Measured before the post existed, or ahead of Hyphae's clock.
+    expect(await s.reach(id, 4 * HOUR, 5, 30 * MIN)).toEqual({ status: 400, error: "bad_request" });
+    expect(await s.reach(id, 4 * HOUR, 5, 4 * HOUR + 2 * MIN)).toEqual({
+      status: 400,
+      error: "bad_request",
+    });
+    const rows = await t.db.select().from(dailyPostReach);
+    expect(rows.filter((x) => x.impressions === 100n)).toHaveLength(1);
+  });
+
+  it("answers not_found for a contribution that is not a daily post of the community", async () => {
+    const s = await lane();
+    const intake = await s.admitOne();
+    expect(await s.reach(intake.contributionId, HOUR, 1, HOUR)).toEqual({
+      status: 404,
+      error: "not_found",
+    });
+    expect(await s.status(intake.contributionId, HOUR)).toBeNull();
+    expect(await s.status(randomUUID(), HOUR)).toBeNull();
+  });
+});
+
+describe("the recovery sweep", () => {
+  it("leaves a daily post alone until its reach window ends, and never messages Telegram for it", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    const sweep = (ms: number) =>
+      strandedWork(t.db, { now: new Date(T0.getTime() + ms), graceMs: 10 * MIN });
+    const mine = (w: Awaited<ReturnType<typeof sweep>>) =>
+      w.evaluations.filter((e) => "contributionId" in e.target && e.target.contributionId === id);
+    expect(mine(await sweep(HOUR + MIN + 12 * HOUR))).toEqual([]);
+    expect(mine(await sweep(HOUR + MIN + DAY + 5 * MIN))).toEqual([]);
+    expect(mine(await sweep(HOUR + MIN + DAY + 11 * MIN))).toHaveLength(1);
+
+    await s.evaluate(id, HOUR + MIN + DAY + 12 * MIN);
+    const later = await sweep(HOUR + MIN + DAY + 30 * MIN);
+    expect(later.notifications.filter((n) => n.contributionId === id)).toEqual([]);
+    const [intake] = await t.db
+      .select()
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, id));
+    expect(intake?.capture).toMatchObject({ source: "organic_x_api" });
+  });
+});
+
+describe("the daily task beside raids", () => {
+  it("is not a raid: it never counts toward the open-raid cap", async () => {
+    const s = await lane();
+    admitted(await s.admit(request(HOUR), 2 * HOUR));
+    const now = new Date(T0.getTime() + 3 * HOUR);
+    expect(await activeRaids(t.db, s.community.id, now)).toEqual([]);
+    const [raid] = await t.db
+      .insert(tasks)
+      .values({
+        communityId: s.community.id,
+        kind: "raid",
+        status: "open",
+        targetUrl: "https://x.com/a/status/1",
+        opensAt: T0,
+        closesAt: new Date(T0.getTime() + DAY),
+      })
+      .returning();
+    expect((await activeRaids(t.db, s.community.id, now)).map((r) => r.id)).toEqual([raid?.id]);
+  });
+});

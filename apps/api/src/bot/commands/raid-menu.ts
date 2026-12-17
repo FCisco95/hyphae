@@ -3,7 +3,7 @@ import { and, desc, eq, gt } from "drizzle-orm";
 import { type CommandContext, type Context, InlineKeyboard } from "grammy";
 import { db } from "../../db.js";
 import { transitionRaid } from "../../member-journey/lifecycle.js";
-import { MAX_OPEN_RAIDS, openRaid } from "../../raid-alerts/alerts.js";
+import { MAX_OPEN_RAIDS, notDailyPostTask, openRaid } from "../../raid-alerts/alerts.js";
 import { raidStats, span, statsLine } from "../../raid-alerts/stats.js";
 import { raidCardsOn } from "../../raid-cards/flag.js";
 import { fetchPost } from "../../x/oembed.js";
@@ -34,6 +34,7 @@ export async function raidsMenu(ctx: CommandContext<Context>) {
   const open = await db.query.tasks.findMany({
     where: and(
       eq(tasks.communityId, community.id),
+      notDailyPostTask,
       eq(tasks.status, "open"),
       gt(tasks.closesAt, now),
     ),

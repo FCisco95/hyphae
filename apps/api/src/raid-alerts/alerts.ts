@@ -7,7 +7,7 @@ import {
   raidSubscriptions,
   tasks,
 } from "@hyphae/db";
-import { and, asc, eq, gt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, lte, or, sql } from "drizzle-orm";
 import { GrammyError } from "grammy";
 import { clipMessageText } from "../bot/text.js";
 import { type Clock, dbClock } from "../rewards/config.js";
@@ -140,11 +140,22 @@ export async function openRaid(
   });
 }
 
+// A community's daily-post task (rewards/daily-posts.ts): kind `open` with no target post and no
+// announcement, the shape migration 0024's tasks_daily_post_day index covers. It is not a raid:
+// it never counts toward the cap and is never listed with raids. An older open brief carries a
+// post or an announcement, so it still is one.
+export const notDailyPostTask = or(
+  eq(tasks.kind, "raid"),
+  isNotNull(tasks.targetUrl),
+  isNotNull(tasks.telegramMessageId),
+);
+
 // Raids still open at `now`, which count toward the cap.
 export function activeRaids(tx: Db, communityId: string, now: Date) {
   return tx.query.tasks.findMany({
     where: and(
       eq(tasks.communityId, communityId),
+      notDailyPostTask,
       eq(tasks.status, "open"),
       gt(tasks.closesAt, now),
     ),

@@ -2,7 +2,7 @@ import { communities, type Db, rewardConfigs, tasks } from "@hyphae/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import type { CommandContext, Context } from "grammy";
 import { rulesTestFor } from "../../payout/rules-test.js";
-import { MAX_OPEN_RAIDS } from "../../raid-alerts/alerts.js";
+import { MAX_OPEN_RAIDS, notDailyPostTask } from "../../raid-alerts/alerts.js";
 import { latestEpoch, RewardConfigPayload } from "../../rewards/config.js";
 import {
   briefContent,
@@ -94,6 +94,7 @@ export async function onboardingHelp(db: Db, ctx: CommandContext<Context>, webOr
       const open = await db.query.tasks.findMany({
         where: and(
           eq(tasks.communityId, resolved.id),
+          notDailyPostTask,
           eq(tasks.status, "open"),
           gt(tasks.closesAt, new Date()),
         ),

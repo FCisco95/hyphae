@@ -34,8 +34,9 @@ import {
 } from "../scoring/scorers.js";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { reconcileCopies } from "./copy.js";
+import { dailyReach, reachLine, withReach } from "./daily-posts.js";
 import { baseOf } from "./decisions.js";
-import type { Capture, RewardIntake } from "./intake.js";
+import { type Capture, type RewardIntake, scoreAfterOf } from "./intake.js";
 import type { Nomination } from "./slots.js";
 
 export type Dispatch = typeof rewardDispatches.$inferSelect;
@@ -211,6 +212,11 @@ export async function beginDispatch(
     const { epoch, payload, task } = await loadContext(tx, intake);
     if (now.getTime() >= epoch.closesAt.getTime()) {
       return { status: "not_ready", reason: "epoch_closed" };
+    }
+    // A daily post waits for its reach window; the delayed job and the recovery sweep come back.
+    const scoreAfter = scoreAfterOf(intake.capture);
+    if (scoreAfter && now.getTime() < scoreAfter.getTime()) {
+      return { status: "not_ready", reason: "waiting_for_reach" };
     }
     const { promptVersion } = payload.scoring;
     const scorers = engineFor(deps, promptVersion)?.registry;
@@ -454,7 +460,9 @@ export async function completeDispatch(
     if (!intake) throw new Error(`reward: intake for ${dispatch.contributionId} missing`);
     const { epoch, payload, task } = await loadContext(tx, intake);
     const eligible = effort !== null && effortEligible(effort);
-    const multiplierBps = eligible ? payload.effort.multiplierBps : NO_MULTIPLIER;
+    // A daily post's reach bonus multiplies with effort; null for every other contribution.
+    const reach = await dailyReach(tx, dispatch.contributionId, payload.rubric.dailyPost);
+    const multiplierBps = withReach(eligible ? payload.effort.multiplierBps : NO_MULTIPLIER, reach);
     const prior = await latestDecision(tx, dispatch.contributionId);
     // An upgrade builds on what the post earned before the copy rule, not on the rule's own overlay.
     const base = await baseDecision(tx, dispatch.contributionId);
@@ -502,7 +510,11 @@ export async function completeDispatch(
         pointUnits: BigInt(base.creditedQuality) * BigInt(base.timingBps) * BigInt(multiplierBps),
       };
     }
-    const explanation = [quality?.reasoning, effort ? `Effort: ${effort.explanation}` : null]
+    const explanation = [
+      quality?.reasoning,
+      effort ? `Effort: ${effort.explanation}` : null,
+      reach ? reachLine(reach) : null,
+    ]
       .filter(Boolean)
       .join("\n\n");
 

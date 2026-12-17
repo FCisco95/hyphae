@@ -36,6 +36,10 @@ const Env = z.object({
   // The rules test on the web (/member/v1/communities/:mint/rules-test), set with the web's flag of
   // the same name. Off: those routes answer 404 not_enabled. It also needs the member login.
   RULES_TEST_WEB_ENABLED: z.enum(["on", "off"]).default("off"),
+  // Organic's daily posts (/v1/integrations/communities/:mint/daily-posts, contract addendum
+  // 2026-12-17). Off: every daily-post route answers 404 not_enabled, and no daily post exists to
+  // score. Scoring changes only under a pinned rubric with daily-post rules either way.
+  DAILY_POSTS_ENABLED: z.enum(["on", "off"]).default("off"),
   // A partial/invalid member-auth configuration disables this separate surface.
   PRIVY_APP_ID: z.string().optional(),
   PRIVY_APP_SECRET: z.string().optional(),
