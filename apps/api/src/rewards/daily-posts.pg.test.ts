@@ -12,7 +12,7 @@ import { sha256Hex } from "../integrations/hmac.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
 import { settleEarlierCopy } from "./copy.js";
-import { admitDailyPost, type QueueEvaluationIn } from "./daily-posts.js";
+import { admitDailyPost, type QueueCopyCheckIn, type QueueEvaluationIn } from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
 if (!url) throw new Error("Use disposable test:pg runner");
@@ -83,14 +83,14 @@ const send = (
   db: typeof a,
   communityId: string,
   req: DailyPostRequest,
-  queue?: QueueEvaluationIn,
+  queues: { queue?: QueueEvaluationIn; queueCopyCheck?: QueueCopyCheckIn } = {},
 ) =>
   admitDailyPost(db, {
     communityId,
     keyId: "organic-test",
     request: req,
     requestHash: sha256Hex(canonicalJson(req)),
-    ...(queue && { queue }),
+    ...queues,
   });
 
 describe("daily posts on real Postgres, two connections at once", () => {
@@ -169,7 +169,7 @@ describe("a daily post and its evaluation job commit together", () => {
 
   it("queues the evaluation in the admission's transaction, to start at scores_after", async () => {
     const c = await community();
-    const r = await send(a, c.id, request(), inTx);
+    const r = await send(a, c.id, request(), { queue: inTx });
     if (r.status !== 201) throw new Error(JSON.stringify(r));
     const jobs = await jobsFor(r.body.contribution_id);
     expect(jobs.map((j) => j.data)).toEqual([
@@ -195,7 +195,7 @@ describe("a daily post and its evaluation job commit together", () => {
       await tx.execute(sql`select pg_sleep(2)`);
     });
     await held;
-    const r = await send(a, c.id, request(), inTx);
+    const r = await send(a, c.id, request(), { queue: inTx });
     await holder;
     if (r.status !== 201) throw new Error(JSON.stringify(r));
     const [job] = await jobsFor(r.body.contribution_id);
@@ -210,15 +210,57 @@ describe("a daily post and its evaluation job commit together", () => {
       sent = await boss.send(queue, job, { startAfter, db: submissionQueueDb(tx) });
       throw new Error("after the insert");
     };
-    await expect(send(a, c.id, req, failing)).rejects.toThrow("after the insert");
+    await expect(send(a, c.id, req, { queue: failing })).rejects.toThrow("after the insert");
     expect(sent).not.toBeNull();
     expect(await boss.getJobById(queue, sent as unknown as string)).toBeNull();
     const rows = await a.select().from(dailyPosts).where(eq(dailyPosts.communityId, c.id));
     expect(rows).toEqual([]);
     // The retry is admitted and queued.
-    const retry = await send(a, c.id, req, inTx);
+    const retry = await send(a, c.id, req, { queue: inTx });
     if (retry.status !== 201) throw new Error(JSON.stringify(retry));
     expect(await jobsFor(retry.body.contribution_id)).toHaveLength(1);
+  });
+});
+
+describe("a daily post's copy-check job", () => {
+  const schema = `daily_copy_${randomUUID().slice(0, 8)}`;
+  const queue = "daily-post-copy";
+  let boss: PgBoss;
+  beforeAll(async () => {
+    boss = new PgBoss({ connectionString: url, schema });
+    boss.on("error", () => {});
+    await boss.start();
+    // As jobs/queue.ts creates it: one job queued or active per post.
+    await boss.createQueue(queue, { policy: "exclusive" });
+  });
+  afterAll(async () => {
+    await boss.stop({ graceful: false });
+  });
+  // As jobs/reward-send.ts sends it.
+  const inTx: QueueCopyCheckIn = (tx, job) =>
+    boss.send(queue, job, { singletonKey: job.contributionId, db: submissionQueueDb(tx) });
+
+  it("is queued once in the admission's transaction, and the sweep's re-send is refused", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request(), { queueCopyCheck: inTx });
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const job = { communityId: c.id, contributionId: r.body.contribution_id };
+    const jobs = await boss.findJobs(queue, { data: job });
+    expect(jobs.map((j) => j.data)).toEqual([job]);
+    // The recovery sweep sends it again while the first still waits: pg-boss keeps one.
+    expect(await boss.send(queue, job, { singletonKey: job.contributionId })).toBeNull();
+    expect(await boss.findJobs(queue, { data: job })).toHaveLength(1);
+  });
+
+  it("leaves neither post nor job when the copy-check insert takes none", async () => {
+    const c = await community();
+    const req = request();
+    // The same post's job already waits (a stale key): the insert answers null.
+    const refused: QueueCopyCheckIn = async () => null;
+    await expect(send(a, c.id, req, { queueCopyCheck: refused })).rejects.toThrow(
+      "the queue took no copy-check job",
+    );
+    expect(await a.select().from(dailyPosts).where(eq(dailyPosts.communityId, c.id))).toEqual([]);
   });
 });
 

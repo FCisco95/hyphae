@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { RubricSchema } from "@hyphae/core";
-import { dailyPosts } from "@hyphae/db";
+import { type Db, dailyPosts } from "@hyphae/db";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildRewardConfigPayload } from "../rewards/config.js";
+import type { CopyCheckJob } from "../rewards/copy.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
 import { createTestDb, seedRewardLane, T0 } from "../rewards/test-db.js";
 import { type DailyPostService, dailyPostService } from "./daily-posts.js";
@@ -34,38 +35,41 @@ beforeAll(async () => {
 afterAll(async () => t.close());
 
 let queued: { job: { communityId: string; target: EvaluationTarget }; startAfter: Date }[];
+let copyChecks: CopyCheckJob[];
 let failQueue = false;
 let refuseJob = false;
+let failCopyQueue = false;
+let refuseCopyJob = false;
 beforeEach(() => {
   queued = [];
+  copyChecks = [];
   failQueue = false;
   refuseJob = false;
+  failCopyQueue = false;
+  refuseCopyJob = false;
 });
 
-// Work the service runs after its answer (the cross-week copy check), awaited by the tests.
-let background: Promise<unknown>[] = [];
-beforeEach(() => {
-  background = [];
-});
+const ownRow = async (tx: Db, contributionId: string) => {
+  const [own] = await tx
+    .select({ id: dailyPosts.id })
+    .from(dailyPosts)
+    .where(eq(dailyPosts.contributionId, contributionId));
+  if (!own) throw new Error("queued outside the admission's transaction");
+};
 
-// The queue insert runs in the admission's own transaction: it sees the rows it is queued for.
+// Both queue inserts run in the admission's own transaction: they see the rows they are for.
 const service = () =>
   dailyPostService(t.db, {
     clock: async () => NOW,
-    background: (work) => {
-      background.push(work);
+    queueCopyCheck: async (tx, job) => {
+      await ownRow(tx, job.contributionId);
+      if (failCopyQueue) throw new Error("queue down");
+      if (refuseCopyJob) return null;
+      copyChecks.push(job);
+      return `copy-${copyChecks.length}`;
     },
     queue: async (tx, job, startAfter) => {
-      const [own] = await tx
-        .select({ id: dailyPosts.id })
-        .from(dailyPosts)
-        .where(
-          eq(
-            dailyPosts.contributionId,
-            "contributionId" in job.target ? job.target.contributionId : "",
-          ),
-        );
-      if (!own) throw new Error("queued outside the admission's transaction");
+      await ownRow(tx, "contributionId" in job.target ? job.target.contributionId : "");
       if (failQueue) throw new Error("queue down");
       // pg-boss answers null when its insert returned no row.
       if (refuseJob) return null;
@@ -174,51 +178,53 @@ describe("the daily-post routes with the switch on", () => {
       .from(dailyPosts)
       .where(eq(dailyPosts.contributionId, body.contribution_id));
     expect(row?.response).toEqual(body);
-    // After answering, the post's cross-week copy answer is settled apart from the scoring queue.
-    expect(background).toHaveLength(1);
-    await Promise.all(background);
-    const [checked] = await t.db
-      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
-      .from(dailyPosts)
-      .where(eq(dailyPosts.contributionId, body.contribution_id));
-    expect(checked?.checkedAt).toBeInstanceOf(Date);
+    // Its cross-week copy check is queued with it, to run now on its own queue.
+    expect(copyChecks).toEqual([
+      { communityId: lane.community.id, contributionId: body.contribution_id },
+    ]);
   });
 
   it.each([
-    ["throws", () => (failQueue = true)],
-    ["accepts no job", () => (refuseJob = true)],
-  ])(
-    "admits nothing when its queue insert %s (503), so the retry is admitted and queued",
-    async (_, fail) => {
-      const req = request();
-      fail();
-      const r = await call("POST", postPath(lane.community.mint), req);
-      expect(r.status).toBe(503);
-      expect(await r.json()).toEqual({ error: "unavailable" });
-      const none = await t.db
-        .select({ id: dailyPosts.id })
-        .from(dailyPosts)
-        .where(eq(dailyPosts.xPostId, req.x_post_id));
-      expect(none).toEqual([]);
-      expect(queued).toEqual([]);
+    ["evaluation insert throws", () => (failQueue = true)],
+    ["evaluation insert accepts no job", () => (refuseJob = true)],
+    ["copy-check insert throws", () => (failCopyQueue = true)],
+    ["copy-check insert accepts no job", () => (refuseCopyJob = true)],
+  ])("admits nothing when its %s (503), so the retry is admitted and queued", async (_, fail) => {
+    const req = request();
+    fail();
+    const r = await call("POST", postPath(lane.community.mint), req);
+    expect(r.status).toBe(503);
+    expect(await r.json()).toEqual({ error: "unavailable" });
+    const none = await t.db
+      .select({ id: dailyPosts.id })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.xPostId, req.x_post_id));
+    expect(none).toEqual([]);
+    // A job the fake took before the failure rolled back with the admission.
+    queued = [];
+    copyChecks = [];
 
-      failQueue = false;
-      refuseJob = false;
-      const retry = await call("POST", postPath(lane.community.mint), req);
-      expect(retry.status).toBe(201);
-      const body = DailyPostAcceptedSchema.parse(await retry.json());
-      expect(queued.map((q) => q.job.target)).toEqual([{ contributionId: body.contribution_id }]);
-    },
-  );
+    failQueue = false;
+    refuseJob = false;
+    failCopyQueue = false;
+    refuseCopyJob = false;
+    const retry = await call("POST", postPath(lane.community.mint), req);
+    expect(retry.status).toBe(201);
+    const body = DailyPostAcceptedSchema.parse(await retry.json());
+    expect(queued.map((q) => q.job.target)).toEqual([{ contributionId: body.contribution_id }]);
+    expect(copyChecks.map((c) => c.contributionId)).toEqual([body.contribution_id]);
+  });
 
   it("replays the first answer for the same request and refuses another body under its key", async () => {
     const req = request();
     const first = await (await call("POST", postPath(lane.community.mint), req)).json();
     queued = [];
+    copyChecks = [];
     const again = await call("POST", postPath(lane.community.mint), req);
     expect(again.status).toBe(201);
     expect(await again.json()).toEqual(first);
     expect(queued).toEqual([]);
+    expect(copyChecks).toEqual([]);
     const other = await call("POST", postPath(lane.community.mint), { ...req, x_handle: "other" });
     expect(other.status).toBe(409);
     expect(await other.json()).toEqual({ error: "idempotency_conflict" });

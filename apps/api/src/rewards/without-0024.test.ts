@@ -21,6 +21,7 @@ import { loadScoreTarget } from "../jobs/score-route.js";
 import { ensureMember } from "../member-journey/ensure-member.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
 import { buildRewardConfigPayload } from "./config.js";
+import { strandedCopyChecks } from "./copy.js";
 import { effectiveResults } from "./effective.js";
 import { runEvaluation } from "./evaluation.js";
 import { strandedWork } from "./recovery.js";
@@ -102,6 +103,7 @@ describe("an image running before migration 0024", () => {
 
     const now = new Date(T0.getTime() + 3_600_000);
     const work = await strandedWork(db, { now, graceMs: 600_000 });
+    expect(await strandedCopyChecks(db, { now, graceMs: 600_000 })).toEqual([]);
     expect(work.notifications.map((n) => n.contributionId)).toEqual([intake.contributionId]);
     expect(await loadScoreTarget(db, intake.contributionId)).toMatchObject({
       messageId: expect.any(Number),
@@ -156,5 +158,9 @@ describe("an image running before migration 0024", () => {
     expect(result.status === "completed" && result.decision.explanation).toBe(
       "Specific to the post and adds a checked result.",
     );
+    // The recovery sweep's copy-check list asks nothing of the missing tables.
+    expect(
+      await strandedCopyChecks(db, { now: new Date(T0.getTime() + 3_600_000), graceMs: 600_000 }),
+    ).toEqual([]);
   });
 });

@@ -14,13 +14,14 @@ import {
   rewardConfigs,
   rewardDecisions,
   rewardIntakes,
+  rewardNominations,
 } from "@hyphae/db";
-import { and, asc, between, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, between, eq, gt, inArray, isNull, lte, ne, sql } from "drizzle-orm";
 import { isoUs, readOnly } from "../pg.js";
 import { dbClock, RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
-import type { Decision } from "./evaluation.js";
-import type { Capture } from "./intake.js";
+import type { Decision, EvaluationTarget } from "./evaluation.js";
+import { type Capture, scoreAfterOf } from "./intake.js";
 
 const withSpam = (flags: readonly RewardFlag[]): RewardFlag[] =>
   [...new Set<RewardFlag>([...flags, "spam"])].sort();
@@ -28,11 +29,20 @@ const withSpam = (flags: readonly RewardFlag[]): RewardFlag[] =>
 interface Post {
   contributionId: string;
   key: CopyKey;
+  // A daily post: its copy length is at most DAILY_POST_COPY_CHARS (admission refuses more).
+  daily: boolean;
 }
 
 const BPS = 10_000;
 
 const isDailyPost = (capture: unknown) => (capture as Capture).source === "organic_x_api";
+
+// The longest daily post the copy rule compares, in copyKey characters; admission refuses a
+// longer one (daily-posts.ts), so the edit check covers every daily post whole, where other work
+// keeps the core limit (EDIT_MAX_CHARS). The other side of a pair is bounded by the threshold's
+// length window around the daily post, so the work stays bounded.
+export const DAILY_POST_COPY_CHARS = 4_000;
+const editCap = (a: Post, b: Post) => (a.daily || b.daily ? Number.POSITIVE_INFINITY : undefined);
 
 // Read in pages, earliest first, so the first match ends the scan without loading the history.
 const EARLIER_PAGE = 500;
@@ -84,7 +94,10 @@ async function findEarlierCopy(
       .orderBy(asc(rewardIntakes.acceptedAt), asc(dailyPosts.contributionId))
       .limit(pageSize);
     for (const e of page) {
-      if (isCopyKey(post.key, copyKey(e.text), thresholdBps)) return e.contributionId;
+      const earlier: Post = { contributionId: e.contributionId, key: copyKey(e.text), daily: true };
+      if (isCopyKey(post.key, earlier.key, thresholdBps, editCap(post, earlier))) {
+        return e.contributionId;
+      }
     }
     const last: { acceptedAt: string; contributionId: string } | undefined = page[page.length - 1];
     if (!last || page.length < pageSize) return null;
@@ -94,22 +107,22 @@ async function findEarlierCopy(
 
 // Decides a daily post's cross-week copy answer and stores it, outside the community lock: the
 // earlier weeks are closed before its own week opened, so the history it reads is frozen and the
-// answer never changes; concurrent runs store the same answer once. The daily-post route starts
-// it right after admission, apart from the scoring queue (integrations/daily-posts.ts); the
-// evaluation job runs it again before it begins a dispatch, as a fallback (evaluation.ts
-// runEvaluation), and a daily post is never scored without it (beginDispatch), so every decision
-// the copy rule reads has its answer. A post whose week has closed can no longer be scored, so no
-// history is read for it. Only an intake captured from Organic reads daily_posts: other work never
-// needs migration 0024.
+// answer never changes; concurrent runs store the same answer once. Only the copy-check job runs
+// it (runCopyCheck, its own queue, one scan at a time), never the scoring job, and a daily post is
+// never scored without the answer (beginDispatch), so every decision the copy rule reads has one.
+// A post whose week has closed can no longer be scored, so no history is read for it. Only an
+// intake captured from Organic reads daily_posts: other work never needs migration 0024. Answers
+// the post's scoreAfter when this call stored the answer.
 export async function settleEarlierCopy(
   db: Db,
   input: { communityId: string; contributionId: string },
   deps: RewardDeps & { pageSize?: number } = {},
-): Promise<void> {
+): Promise<{ scoreAfter: Date } | undefined> {
   const answer = await readOnly(db, async (tx) => {
     const [intake] = await tx
       .select({
         capture: rewardIntakes.capture,
+        acceptedAt: rewardIntakes.acceptedAt,
         epochId: rewardIntakes.epochId,
         configId: rewardIntakes.configId,
       })
@@ -142,8 +155,13 @@ export async function settleEarlierCopy(
     if (!config) return undefined;
     const payload = RewardConfigPayload.parse(config.payload);
     if (!payload.copy || !payload.rubric.dailyPost) return undefined;
-    const post = { contributionId: input.contributionId, key: copyKey(row.text) };
+    const post: Post = {
+      contributionId: input.contributionId,
+      key: copyKey(row.text),
+      daily: true,
+    };
     return {
+      scoreAfter: scoreAfterOf(intake.capture) ?? intake.acceptedAt,
       copyOf: await findEarlierCopy(
         tx,
         input.communityId,
@@ -154,14 +172,92 @@ export async function settleEarlierCopy(
       ),
     };
   });
-  if (!answer) return;
-  await db
+  if (!answer) return undefined;
+  const stored = await db
     .update(dailyPosts)
     .set({ earlierCopyOf: answer.copyOf, earlierCopyCheckedAt: sql`now()` })
     .where(
       and(
         eq(dailyPosts.contributionId, input.contributionId),
         isNull(dailyPosts.earlierCopyCheckedAt),
+      ),
+    )
+    .returning({ id: dailyPosts.id });
+  return stored.length > 0 ? { scoreAfter: answer.scoreAfter } : undefined;
+}
+
+export interface CopyCheckJob {
+  communityId: string;
+  contributionId: string;
+}
+
+export interface CopyCheckDeps extends RewardDeps {
+  pageSize?: number;
+  // Queues an evaluation to start at an instant (jobs/reward-send.ts sendEvaluationAt).
+  send: (
+    job: { communityId: string; target: EvaluationTarget },
+    startAfter: Date,
+  ) => Promise<unknown>;
+}
+
+// The copy-check job (queued in the admission's transaction, and again by the recovery sweep):
+// stores the answer, then queues the evaluation that was waiting for it, at the post's scoreAfter,
+// so a post admitted in the week's last hours is scored as soon as its answer exists. A live
+// new-work nomination owns its contribution's evaluation (recovery.ts strandedWork), so the job
+// queues the ready nominations instead of the contribution then. Duplicate evaluations are
+// harmless: the dispatch rows make them idempotent.
+export async function runCopyCheck(db: Db, job: CopyCheckJob, deps: CopyCheckDeps): Promise<void> {
+  const stored = await settleEarlierCopy(db, job, deps);
+  if (!stored) return;
+  const nominations = await db
+    .select({ id: rewardNominations.id, state: rewardNominations.state })
+    .from(rewardNominations)
+    .where(
+      and(
+        eq(rewardNominations.communityId, job.communityId),
+        eq(rewardNominations.contributionId, job.contributionId),
+        eq(rewardNominations.kind, "new_work"),
+        ne(rewardNominations.state, "withdrawn"),
+      ),
+    );
+  const targets: EvaluationTarget[] =
+    nominations.length === 0
+      ? [{ contributionId: job.contributionId }]
+      : nominations.filter((n) => n.state === "ready").map((n) => ({ nominationId: n.id }));
+  for (const target of targets) {
+    await deps.send({ communityId: job.communityId, target }, stored.scoreAfter);
+  }
+}
+
+// Daily posts whose copy answer is still missing a grace after admission, in weeks still open,
+// under a configuration that needs one: their copy-check job was lost, so the sweep queues it
+// again (the queue keeps one per post). A database without migration 0024, or where no
+// configuration has daily posts, is never asked for daily_posts, so the sweep runs as before.
+export async function strandedCopyChecks(
+  db: Db,
+  input: { now: Date; graceMs: number },
+): Promise<CopyCheckJob[]> {
+  const needsCheck = sql`${rewardConfigs.payload} -> 'copy' is not null and ${rewardConfigs.payload} -> 'rubric' -> 'dailyPost' is not null`;
+  const [any] = await db
+    .select({ tables: sql<boolean>`to_regclass('public.daily_posts') is not null` })
+    .from(rewardConfigs)
+    .where(needsCheck)
+    .limit(1);
+  if (!any?.tables) return [];
+  return db
+    .select({ communityId: dailyPosts.communityId, contributionId: dailyPosts.contributionId })
+    .from(dailyPosts)
+    .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
+    .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
+    .innerJoin(rewardConfigs, eq(rewardConfigs.id, rewardIntakes.configId))
+    .where(
+      and(
+        isNull(dailyPosts.earlierCopyCheckedAt),
+        eq(epochs.status, "open"),
+        gt(epochs.closesAt, input.now),
+        lte(rewardIntakes.acceptedAt, new Date(input.now.getTime() - input.graceMs)),
+        sql`${rewardIntakes.capture} ->> 'source' = 'organic_x_api'`,
+        needsCheck,
       ),
     );
 }
@@ -179,7 +275,7 @@ const matchIn = (post: Post, earlier: readonly Post[], thresholdBps: number) =>
   earlier.find(
     (e) =>
       quickCopyVerdict(post.key, e.key, thresholdBps) ??
-      editCopyVerdict(post.key, e.key, thresholdBps),
+      editCopyVerdict(post.key, e.key, thresholdBps, editCap(post, e)),
   );
 
 // Brings the epoch to the one result the rule defines, whatever order the posts were scored in
@@ -277,13 +373,13 @@ export async function reconcileCopies(
       settled.push({ contributionId, lineage, original: null, earlierWeek: false });
       continue;
     }
-    const post: Post = { contributionId, key: copyKey(text) };
+    const post: Post = { contributionId, key: copyKey(text), daily: isDailyPost(capture) };
     let original: Post | undefined;
     let earlierWeek = false;
     // The stored answer only (settleEarlierCopy): no history is read under the lock.
     const copied = isDailyPost(capture) ? stored.get(contributionId)?.earlierCopyOf : null;
     if (copied) {
-      original = { contributionId: copied, key: post.key };
+      original = { contributionId: copied, key: post.key, daily: true };
       earlierWeek = true;
     }
     original ??= matchIn(post, keepers, rule.thresholdBps);

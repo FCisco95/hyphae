@@ -1,5 +1,6 @@
 import type { Db } from "@hyphae/db";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
+import type { CopyCheckJob } from "../rewards/copy.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
 import { boss, QUEUES } from "./queue.js";
 
@@ -30,6 +31,21 @@ export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
 // queues its evaluation this way.
 export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: Date) =>
   boss.send(QUEUES.rewardEvaluation, job, { startAfter, db: submissionQueueDb(tx) });
+
+// The same job to start at an instant (a daily post's scoreAfter): the copy-check job queues the
+// evaluation its answer was holding back.
+export const sendEvaluationAt = (job: RewardEvaluationJob, startAfter: Date) =>
+  boss.send(QUEUES.rewardEvaluation, job, { startAfter });
+
+// A daily post's copy check, one queued or active per post (queue.ts); inserted in the admission's
+// transaction like its evaluation, and re-sent by the recovery sweep (a duplicate answers null).
+export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob) =>
+  boss.send(QUEUES.dailyPostCopy, job, {
+    singletonKey: job.contributionId,
+    db: submissionQueueDb(tx),
+  });
+export const sendCopyCheck = (job: CopyCheckJob) =>
+  boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

@@ -5,6 +5,7 @@ import { GATE_READY_QUEUE_OPTIONS } from "../payout/gate-ready-notify.js";
 export const QUEUES = {
   score: "score",
   rewardEvaluation: "reward-evaluation",
+  dailyPostCopy: "daily-post-copy",
   rewardRetrieval: "reward-retrieval",
   rewardNotify: "reward-notify",
   rewardRecovery: "reward-recovery",
@@ -38,6 +39,17 @@ export async function startQueue() {
     retryDelay: 30,
     retryBackoff: true,
     expireInSeconds: 180,
+  });
+  // A daily post's cross-week copy check (rewards/copy.ts runCopyCheck): one job queued or active
+  // per post (singletonKey = its contribution), so the sweep's re-send never doubles a scan; one
+  // worker consumer, so scans run one at a time apart from scoring. A scan reads the community's
+  // whole history of daily posts, so it may run for minutes.
+  await boss.createQueue(QUEUES.dailyPostCopy, {
+    policy: "exclusive",
+    retryLimit: 3,
+    retryDelay: 30,
+    retryBackoff: true,
+    expireInSeconds: 900,
   });
   await boss.createQueue(QUEUES.rewardRetrieval, { retryLimit: 2, expireInSeconds: 60 });
   // Telegram delivery retries on its own; a failed message never re-runs scoring.

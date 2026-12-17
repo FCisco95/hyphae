@@ -23,7 +23,7 @@ import { epochCommitments } from "../payout/commitments.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
 import { closeEpoch } from "./close.js";
 import { buildRewardConfigPayload, type Clock, setRewardIntakePaused } from "./config.js";
-import { settleEarlierCopy } from "./copy.js";
+import { runCopyCheck, settleEarlierCopy, strandedCopyChecks } from "./copy.js";
 import {
   addDailyPostReach,
   admitDailyPost,
@@ -35,7 +35,7 @@ import {
   usOf,
   withReach,
 } from "./daily-posts.js";
-import { beginDispatch, runEvaluation } from "./evaluation.js";
+import { beginDispatch, type EvaluationTarget, runEvaluation } from "./evaluation.js";
 import { admitContribution } from "./intake.js";
 import { strandedWork } from "./recovery.js";
 import { nominate } from "./slots.js";
@@ -100,6 +100,14 @@ const quality = (score: number, flags: string[] = []) => ({
   reasoning: "Real work on the coin, in the member's own words.",
 });
 
+const effortMet = {
+  originalSubstance: { met: true, note: "own test" },
+  inspectableWork: { met: true, note: "steps and output" },
+  communityContribution: { met: true, note: "useful to holders" },
+  missingEssentialEvidence: null,
+  explanation: "You tested the page and posted what you found, which others can check.",
+};
+
 function model(score = 82, flags: string[] = []) {
   const prompts: Prompt[] = [];
   return {
@@ -113,8 +121,22 @@ function model(score = 82, flags: string[] = []) {
 
 async function lane(payload = dailyPayload) {
   const s = await seedRewardLane(t.db, payload);
-  const admit = (req: DailyPostRequest, atMs: number) =>
-    admitDailyPost(
+  // The evaluations the copy-check job queued once it stored an answer.
+  const sent: { job: { communityId: string; target: EvaluationTarget }; startAfter: Date }[] = [];
+  const copyCheck = (contributionId: string, atMs: number) =>
+    runCopyCheck(
+      t.db,
+      { communityId: s.community.id, contributionId },
+      {
+        clock: clockAt(atMs),
+        send: async (job, startAfter) => {
+          sent.push({ job, startAfter });
+        },
+      },
+    );
+  // By default the copy-check job runs as the worker would, as soon as the admission commits.
+  const admit = async (req: DailyPostRequest, atMs: number, opts: { check?: boolean } = {}) => {
+    const r = await admitDailyPost(
       t.db,
       {
         communityId: s.community.id,
@@ -124,6 +146,11 @@ async function lane(payload = dailyPayload) {
       },
       { clock: clockAt(atMs) },
     );
+    if (r.status === 201 && r.intake && opts.check !== false) {
+      await copyCheck(r.intake.contributionId, atMs);
+    }
+    return r;
+  };
   const evaluate = (contributionId: string, atMs: number, m = model()) =>
     runEvaluation(
       t.db,
@@ -152,7 +179,7 @@ async function lane(payload = dailyPayload) {
       { communityId: s.community.id, contributionId },
       { clock: clockAt(atMs) },
     );
-  return { ...s, admit, evaluate, reach, status };
+  return { ...s, admit, copyCheck, sent, evaluate, reach, status };
 }
 
 const admitted = (r: DailyPostAdmission) => {
@@ -293,6 +320,17 @@ describe("admitDailyPost", () => {
     await refuse(base, HOUR + DAY + MIN, 400, "post_too_old");
     await refuse(request(3 * HOUR), HOUR, 400, "post_too_old");
     await refuse({ ...base, local_date: "2026-10-03" }, at, 400, "local_date_mismatch");
+    // Longer than the copy rule compares whole once normalized (U+FB00 folds to "ff"), though
+    // within the request's 4,000 characters.
+    const long = { ...base, text: `$MYCEL ${"\uFB00".repeat(2_100)}` };
+    expect(long.text.length).toBeLessThanOrEqual(4_000);
+    await refuse(long, at, 400, "bad_request");
+    expect(
+      await t.db
+        .select({ id: dailyPosts.id })
+        .from(dailyPosts)
+        .where(eq(dailyPosts.xPostId, base.x_post_id)),
+    ).toEqual([]);
     // The member's own day may be the UTC day before or after.
     admitted(await s.admit({ ...request(HOUR), local_date: "2026-09-30" }, at));
     admitted(await s.admit({ ...request(HOUR), local_date: "2026-10-02" }, at));
@@ -662,6 +700,41 @@ describe("scoring a daily post", () => {
     expect(byId.get(first.body.contribution_id)).toMatchObject({ copyOf: null });
   });
 
+  it("zeroes long near-copies past the core's 2,000-character edit limit, in a week and across weeks", async () => {
+    const s = await lane();
+    const body = "abcdefghijklmnopqrstuvwxyz".repeat(120).slice(0, 3_000);
+    const text = `$MYCEL notes: ${body}`;
+    // One character in 25 dropped: 4% apart, so a copy at 95%.
+    const edited = `$MYCEL notes: ${[...body].filter((_, i) => i % 25 !== 0).join("")}`;
+    const first = admitted(await s.admit(request(HOUR, { text }), HOUR + MIN));
+    const near = admitted(await s.admit(request(2 * HOUR, { text: edited }), 2 * HOUR + MIN));
+    await s.evaluate(first.body.contribution_id, HOUR + MIN + DAY, model(80));
+    await s.evaluate(near.body.contribution_id, 2 * HOUR + MIN + DAY, model(80));
+    expect((await s.status(near.body.contribution_id, 2 * DAY))?.score).toMatchObject({
+      points: "0",
+      explanation: expect.stringMatching(/^Correction: Copy: .* this epoch/),
+    });
+    expect((await s.status(first.body.contribution_id, 2 * DAY))?.score?.points).toBe("80");
+
+    const [epoch1] = await t.db
+      .select({ id: rewardIntakes.epochId })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, first.body.contribution_id));
+    await closeEpoch(
+      t.db,
+      { communityId: s.community.id, epochId: epoch1?.id as string },
+      { clock: clockAt(WEEK) },
+    );
+    const later = admitted(
+      await s.admit(request(WEEK + HOUR, { text: edited }), WEEK + HOUR + MIN),
+    );
+    const [row] = await t.db
+      .select({ copyOf: dailyPosts.earlierCopyOf })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, later.body.contribution_id));
+    expect(row?.copyOf).toBe(first.body.contribution_id);
+  });
+
   it("reports a post the week closed on before its score as unscored", async () => {
     const s = await lane();
     const r = admitted(await s.admit(request(WEEK - HOUR - MIN), WEEK - HOUR));
@@ -693,7 +766,9 @@ describe("scoring a daily post", () => {
       { clock: clockAt(WEEK) },
     );
     const copy = admitted(
-      await s.admit(request(WEEK + HOUR, { text: texts[2] as string }), WEEK + HOUR + MIN),
+      await s.admit(request(WEEK + HOUR, { text: texts[2] as string }), WEEK + HOUR + MIN, {
+        check: false,
+      }),
     );
     // One row a page: the original is on the third.
     await settleEarlierCopy(
@@ -712,7 +787,7 @@ describe("scoring a daily post", () => {
 
   it("never scans history for a post whose week has closed", async () => {
     const s = await lane();
-    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
     await settleEarlierCopy(
       t.db,
       { communityId: s.community.id, contributionId: r.body.contribution_id },
@@ -725,39 +800,61 @@ describe("scoring a daily post", () => {
     expect(row?.checkedAt).toBeNull();
   });
 
-  it("settles the answer for a nomination's contribution too", async () => {
+  it("queues a ready nomination, not its contribution, once the answer is stored, and it scores", async () => {
     const s = await lane();
-    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
+    const id = r.body.contribution_id;
     const [post] = await t.db
       .select({ memberId: dailyPosts.memberId })
       .from(dailyPosts)
-      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+      .where(eq(dailyPosts.contributionId, id));
     const nominated = await nominate(
       t.db,
       {
         communityId: s.community.id,
         memberId: post?.memberId as string,
-        contributionId: r.body.contribution_id,
+        contributionId: id,
         idempotencyKey: randomUUID(),
       },
       { clock: clockAt(2 * HOUR) },
     );
     if (nominated.status !== "nominated") throw new Error(nominated.status);
-    await runEvaluation(
-      t.db,
-      { communityId: s.community.id, target: { nominationId: nominated.nomination.id } },
-      { model: "test:fake", call: model().call, horizonMs: 5 * MIN, clock: clockAt(3 * HOUR) },
-    );
-    const [row] = await t.db
-      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
-      .from(dailyPosts)
-      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
-    expect(row?.checkedAt).toBeInstanceOf(Date);
+    const target = { nominationId: nominated.nomination.id };
+    const after = HOUR + MIN + DAY;
+    const both = {
+      prompts: [] as Prompt[],
+      call: async () => ({
+        output: { ...quality(80), effort: effortMet },
+        latencyMs: 5,
+        costMicroUsd: 100,
+      }),
+    };
+    const run = (atMs: number) =>
+      runEvaluation(
+        t.db,
+        { communityId: s.community.id, target },
+        { model: "test:fake", call: both.call, horizonMs: 5 * MIN, clock: clockAt(atMs) },
+      );
+    // The scoring job never reads history itself: it waits for the copy-check job.
+    expect(await run(after)).toEqual({ status: "not_ready", reason: "waiting_for_copy_check" });
+    await s.copyCheck(id, after + MIN);
+    expect(s.sent).toEqual([
+      {
+        job: { communityId: s.community.id, target },
+        startAfter: new Date(T0.getTime() + after),
+      },
+    ]);
+    expect((await run(after + 2 * MIN)).status).toBe("completed");
+    const [decision] = await t.db
+      .select({ pointUnits: rewardDecisions.pointUnits })
+      .from(rewardDecisions)
+      .where(eq(rewardDecisions.contributionId, id));
+    expect(decision?.pointUnits).toBeGreaterThan(0n);
   });
 
-  it("is scored only once its cross-week copy answer is stored, which the job decides first", async () => {
+  it("is scored only once the copy-check job has stored its answer, and that job queues it", async () => {
     const s = await lane();
-    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
     const id = r.body.contribution_id;
     const after = HOUR + MIN + DAY;
     expect(
@@ -767,13 +864,47 @@ describe("scoring a daily post", () => {
         { clock: clockAt(after) },
       ),
     ).toEqual({ status: "not_ready", reason: "waiting_for_copy_check" });
-    expect((await s.evaluate(id, after, model(80))).status).toBe("completed");
-    const [row] = await t.db
-      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt, copyOf: dailyPosts.earlierCopyOf })
-      .from(dailyPosts)
-      .where(eq(dailyPosts.contributionId, id));
-    expect(row?.checkedAt).toBeInstanceOf(Date);
-    expect(row?.copyOf).toBeNull();
+    // The scoring job does not scan history in its place.
+    expect(
+      await runEvaluation(
+        t.db,
+        { communityId: s.community.id, target: { contributionId: id } },
+        { model: "test:fake", call: model(80).call, horizonMs: 5 * MIN, clock: clockAt(after) },
+      ),
+    ).toEqual({ status: "not_ready", reason: "waiting_for_copy_check" });
+    const read = async () => {
+      const [row] = await t.db
+        .select({ checkedAt: dailyPosts.earlierCopyCheckedAt, copyOf: dailyPosts.earlierCopyOf })
+        .from(dailyPosts)
+        .where(eq(dailyPosts.contributionId, id));
+      return row;
+    };
+    expect((await read())?.checkedAt).toBeNull();
+    await s.copyCheck(id, after + MIN);
+    expect((await read())?.checkedAt).toBeInstanceOf(Date);
+    expect((await read())?.copyOf).toBeNull();
+    // At the post's scores_after, which has passed, so the evaluation runs at once.
+    expect(s.sent).toEqual([
+      {
+        job: { communityId: s.community.id, target: { contributionId: id } },
+        startAfter: new Date(T0.getTime() + after),
+      },
+    ]);
+    // A second run finds the answer stored and queues nothing more.
+    await s.copyCheck(id, after + 2 * MIN);
+    expect(s.sent).toHaveLength(1);
+    expect((await s.evaluate(id, after + 2 * MIN, model(80))).status).toBe("completed");
+  });
+
+  it("queues the evaluation at scores_after when the answer comes first, as it normally does", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    expect(s.sent).toEqual([
+      {
+        job: { communityId: s.community.id, target: { contributionId: r.body.contribution_id } },
+        startAfter: new Date(T0.getTime() + HOUR + MIN + DAY),
+      },
+    ]);
   });
 
   it("leaves every other contribution exactly as before: no wait, no reach", async () => {
@@ -789,6 +920,34 @@ describe("scoring a daily post", () => {
       { clock: clockAt(2 * MIN) },
     );
     expect(begun.status).toBe("begun");
+  });
+});
+
+describe("strandedCopyChecks", () => {
+  it("lists a daily post whose copy check is missing past the grace, while its week is open", async () => {
+    const s = await lane();
+    const lost = admitted(await s.admit(request(HOUR), HOUR + MIN, { check: false }));
+    admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const fresh = admitted(await s.admit(request(2 * HOUR), 2 * HOUR, { check: false }));
+    const stranded = async (ms: number) =>
+      (
+        await strandedCopyChecks(t.db, {
+          now: new Date(T0.getTime() + ms),
+          graceMs: 10 * MIN,
+        })
+      )
+        .filter((j) => j.communityId === s.community.id)
+        .map((j) => j.contributionId)
+        .sort();
+    expect(await stranded(2 * HOUR + 5 * MIN)).toEqual([lost.body.contribution_id]);
+    expect(await stranded(2 * HOUR + 11 * MIN)).toEqual(
+      [lost.body.contribution_id, fresh.body.contribution_id].sort(),
+    );
+    // Once the week has closed the post can no longer be scored, so nothing is re-sent.
+    expect(await stranded(WEEK + MIN)).toEqual([]);
+    // A stored answer takes it off the list.
+    await s.copyCheck(lost.body.contribution_id, 3 * HOUR);
+    expect(await stranded(3 * HOUR)).toEqual([fresh.body.contribution_id]);
   });
 });
 

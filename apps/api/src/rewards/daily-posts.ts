@@ -42,6 +42,7 @@ import {
   type RewardDeps,
   withCommunityLock,
 } from "./config.js";
+import { type CopyCheckJob, DAILY_POST_COPY_CHARS } from "./copy.js";
 import type { EvaluationTarget } from "./evaluation.js";
 import {
   admitUnderLock,
@@ -171,14 +172,19 @@ export type QueueEvaluationIn = (
   startAfter: Date,
 ) => Promise<string | null>;
 
+// Queues the post's cross-week copy check the same way, to run now on its own queue (copy.ts
+// runCopyCheck; jobs/reward-send.ts sendCopyCheckIn), when its configuration has the copy rule.
+export type QueueCopyCheckIn = (tx: Db, job: CopyCheckJob) => Promise<string | null>;
+
 export interface AdmitDailyPostInput {
   communityId: string;
   keyId: string;
   request: DailyPostRequest;
   // sha256 of the request's canonical JSON: the idempotency key answers only the same request.
   requestHash: string;
-  // Absent only in tests that run the evaluation themselves.
+  // Absent only in tests that run the evaluation and the copy check themselves.
   queue?: QueueEvaluationIn;
+  queueCopyCheck?: QueueCopyCheckIn;
 }
 
 // The intake is returned only when this call admitted the post (a replay queues nothing).
@@ -212,9 +218,13 @@ export async function admitDailyPost(
       .from(rewardConfigs)
       .where(eq(rewardConfigs.id, await admissionConfigId(tx, epoch, now)));
     if (!config) throw new Error(`daily-post: epoch ${epoch.id} config missing`);
-    const { rubric } = RewardConfigPayload.parse(config.payload);
+    const payload = RewardConfigPayload.parse(config.payload);
+    const { rubric } = payload;
     if (!rubric.dailyPost || !rubric.ticker) return fail(403, "daily_posts_not_enabled");
     if (!namesTicker(request.text, rubric.ticker)) return fail(400, "no_ticker");
+    // The copy rule compares a daily post whole (copy.ts DAILY_POST_COPY_CHARS).
+    const copyLength = copyKey(request.text).chars.length;
+    if (copyLength > DAILY_POST_COPY_CHARS) return fail(400, "bad_request");
 
     // Every refusal comes before anything is written, so a refused request leaves no member,
     // task or row behind.
@@ -339,7 +349,7 @@ export async function admitDailyPost(
         xHandle: request.x_handle,
         postedAt: new Date(request.posted_at),
         response: body,
-        copyLength: copyKey(request.text).chars.length,
+        copyLength,
         createdAt: now,
       })
       .returning({ id: dailyPosts.id });
@@ -361,6 +371,13 @@ export async function admitDailyPost(
         scoreAfter,
       );
       if (!job) throw new Error("daily-post: the queue took no evaluation job");
+    }
+    if (input.queueCopyCheck && payload.copy) {
+      const job = await input.queueCopyCheck(tx, {
+        communityId,
+        contributionId: intake.contributionId,
+      });
+      if (!job) throw new Error("daily-post: the queue took no copy-check job");
     }
     return { status: 201, body, intake };
   });

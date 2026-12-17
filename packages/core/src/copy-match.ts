@@ -331,15 +331,21 @@ export function quickCopyVerdict(
 
 // Insertion/deletion matching is limited to 2,000 normalized characters to bound each comparison.
 // Longer posts still use the identical-text and positional-substitution checks above.
+export const EDIT_MAX_CHARS = 2_000;
+
+// `maxChars` raises that limit for a caller that bounds one side's length itself (a daily post,
+// 4,000 at admission): the other side is then within the threshold's length window of it, or the
+// band check rejects the pair at once, so the work stays bounded.
 export function editCopyVerdict(
   candidate: CopyKey,
   earlier: CopyKey,
   thresholdBps: number = COPY_THRESHOLD_BPS,
+  maxChars: number = EDIT_MAX_CHARS,
 ): boolean {
   const limit = limitFor(candidate, earlier, thresholdBps);
   const a = candidate.chars;
   const b = earlier.chars;
-  if (a.length > 2_000 || b.length > 2_000) return false;
+  if (a.length > maxChars || b.length > maxChars) return false;
   // Text both posts share at either end does not change the distance and is not worked through.
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
@@ -356,10 +362,11 @@ export function isCopyKey(
   candidate: CopyKey,
   earlier: CopyKey,
   thresholdBps: number = COPY_THRESHOLD_BPS,
+  maxChars: number = EDIT_MAX_CHARS,
 ): boolean {
   return (
     quickCopyVerdict(candidate, earlier, thresholdBps) ??
-    editCopyVerdict(candidate, earlier, thresholdBps)
+    editCopyVerdict(candidate, earlier, thresholdBps, maxChars)
   );
 }
 

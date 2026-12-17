@@ -33,7 +33,7 @@ import {
   routeFor,
 } from "../scoring/scorers.js";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
-import { earlierCopySettled, reconcileCopies, settleEarlierCopy } from "./copy.js";
+import { earlierCopySettled, reconcileCopies } from "./copy.js";
 import { dailyReach, reachLine, withReach } from "./daily-posts.js";
 import { baseOf } from "./decisions.js";
 import { type Capture, type RewardIntake, scoreAfterOf } from "./intake.js";
@@ -218,8 +218,9 @@ export async function beginDispatch(
     if (scoreAfter && now.getTime() < scoreAfter.getTime()) {
       return { status: "not_ready", reason: "waiting_for_reach" };
     }
-    // Nor is it scored before its cross-week copy answer is stored (copy.ts settleEarlierCopy,
-    // which runEvaluation runs outside this lock), so the copy rule never reads history here.
+    // Nor is it scored before its cross-week copy answer is stored (copy.ts runCopyCheck, on its
+    // own queue, which queues the evaluation again once it has stored the answer), so neither the
+    // copy rule nor this job ever reads history.
     if (
       payload.copy &&
       payload.rubric.dailyPost &&
@@ -705,20 +706,6 @@ export interface ProviderResult {
 }
 
 // The Jev engines are set only where enabled; an epoch pinned to a scorer they lack is not ready.
-async function nominatedContribution(
-  db: Db,
-  communityId: string,
-  nominationId: string,
-): Promise<string | undefined> {
-  const [row] = await db
-    .select({ contributionId: rewardNominations.contributionId })
-    .from(rewardNominations)
-    .where(
-      and(eq(rewardNominations.id, nominationId), eq(rewardNominations.communityId, communityId)),
-    );
-  return row?.contributionId;
-}
-
 export interface EvaluationDeps extends RewardDeps, JevEngines {
   model: string;
   call: (prompt: Prompt, purpose: RewardPurpose) => Promise<ProviderResult>;
@@ -741,15 +728,6 @@ export async function runEvaluation(
   input: { communityId: string; target: EvaluationTarget },
   deps: EvaluationDeps,
 ): Promise<RunResult> {
-  // A daily post's cross-week copy answer, decided before the lock is taken (copy.ts); usually
-  // already stored at admission, and skipped once the post's week has closed.
-  const contributionId =
-    "contributionId" in input.target
-      ? input.target.contributionId
-      : await nominatedContribution(db, input.communityId, input.target.nominationId);
-  if (contributionId) {
-    await settleEarlierCopy(db, { communityId: input.communityId, contributionId }, deps);
-  }
   const begun = await beginDispatch(
     db,
     { communityId: input.communityId, target: input.target, model: deps.model },

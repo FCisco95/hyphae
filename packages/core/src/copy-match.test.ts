@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { copyNormalize, firstCopyOf, isCopy } from "./copy-match.js";
+import {
+  COPY_THRESHOLD_BPS,
+  copyKey,
+  copyNormalize,
+  firstCopyOf,
+  isCopy,
+  isCopyKey,
+} from "./copy-match.js";
 
 const ORIGINAL =
   "Epoch rewards only count what the scorer can verify: the snapshot closes at 00:00Z and holds are read inside the 24 h window after it.";
@@ -325,6 +332,20 @@ describe("isCopy", () => {
     const deleted = [...base].filter((_, i) => i % 25 !== 0).join("");
     expect(isCopy(deleted, base)).toBe(copied);
     expect(isCopy(base, deleted)).toBe(copied);
+  });
+
+  it("compares scattered deletions past 2,000 characters when the caller raises the cap", () => {
+    const base = "abcdefghijklmnopqrstuvwxyz".repeat(160).slice(0, 4_000);
+    const deleted = [...base].filter((_, i) => i % 25 !== 0).join("");
+    expect(isCopyKey(copyKey(deleted), copyKey(base))).toBe(false);
+    expect(isCopyKey(copyKey(deleted), copyKey(base), COPY_THRESHOLD_BPS, 4_000)).toBe(true);
+    expect(isCopyKey(copyKey(base), copyKey(deleted), COPY_THRESHOLD_BPS, 4_000)).toBe(true);
+    // Past the window of the bounded side, the pair is rejected before any edit work.
+    const started = performance.now();
+    expect(
+      isCopyKey(copyKey(base), copyKey("z".repeat(80_000)), COPY_THRESHOLD_BPS, Infinity),
+    ).toBe(false);
+    expect(performance.now() - started).toBeLessThan(100);
   });
 
   it("still detects substitutions in a 2,500-character post", () => {

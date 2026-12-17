@@ -8,7 +8,13 @@ import { env } from "../env.js";
 import { dueHoldChecks, holdCheckerFromEnv, runHoldChecks } from "../payout/hold-gate.js";
 import { raidCardsOn } from "../raid-cards/flag.js";
 import { closeEpoch, dueCloses } from "../rewards/close.js";
-import { openCopyEpochs, reconcileEpoch } from "../rewards/copy.js";
+import {
+  type CopyCheckJob,
+  openCopyEpochs,
+  reconcileEpoch,
+  runCopyCheck,
+  strandedCopyChecks,
+} from "../rewards/copy.js";
 import { type EvaluationTarget, type RunResult, runEvaluation } from "../rewards/evaluation.js";
 import {
   decisionNotified,
@@ -30,7 +36,9 @@ import { type RewardOutcome, rewardMessage } from "./reward-message.js";
 import {
   type RewardEvaluationJob,
   type RewardRetrievalJob,
+  sendCopyCheck,
   sendEvaluation,
+  sendEvaluationAt,
   sendRetrieval,
 } from "./reward-send.js";
 import { loadScoreTarget, scoreTarget, scoreText } from "./score-route.js";
@@ -83,6 +91,12 @@ function outcomeOf(result: RunResult): RewardOutcome | null {
   if (result.status === "pending_evidence") return result;
   if (result.status === "pending_reconciliation") return { status: "pending_reconciliation" };
   return null;
+}
+
+// A daily post's cross-week copy check, on its own queue so a long scan never holds up scoring.
+export async function checkDailyPostCopy(job: CopyCheckJob): Promise<void> {
+  await runCopyCheck(db, job, { send: sendEvaluationAt });
+  console.log(JSON.stringify({ job: "daily-post-copy", ...job }));
 }
 
 export async function evaluateReward(job: RewardEvaluationJob): Promise<void> {
@@ -162,6 +176,17 @@ export async function recoverRewardWork(): Promise<void> {
       ),
     );
   }
+  // Daily posts whose copy check was lost; isolated like the settles, so a failure here never
+  // stops the work around it.
+  const copyChecks = await strandedCopyChecks(db, { now, graceMs: RECOVERY_GRACE_MS }).catch(
+    (e: unknown) => {
+      console.error(
+        JSON.stringify({ job: "reward-recovery", copyChecks: "failed", error: String(e) }),
+      );
+      return [];
+    },
+  );
+  for (const job of copyChecks) await sendCopyCheck(job);
   const work = await strandedWork(db, { now, graceMs: RECOVERY_GRACE_MS });
   for (const job of work.evaluations) await sendEvaluation(job);
   for (const job of work.retrievals) await boss.send(QUEUES.rewardRetrieval, job);
@@ -184,6 +209,7 @@ export async function recoverRewardWork(): Promise<void> {
       notifications: work.notifications.length,
       closes: closes.length,
       holdChecks: holds.length,
+      copyChecks: copyChecks.length,
       settles,
     }),
   );

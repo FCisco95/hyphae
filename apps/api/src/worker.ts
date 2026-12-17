@@ -1,6 +1,7 @@
 import { deliverGateReadyJob } from "./jobs/gate-ready-jobs.js";
 import { QUEUES, startQueue } from "./jobs/queue.js";
 import {
+  checkDailyPostCopy,
   checkEpochHolds,
   closeRewardEpoch,
   evaluateReward,
@@ -16,6 +17,7 @@ import {
 import { notifyScoringFailed, type ScoreJob, scoreContribution } from "./jobs/score.js";
 import { type PayoutSettleJob, settlePayouts } from "./jobs/settle-jobs.js";
 import type { GateReadyJob } from "./payout/gate-ready.js";
+import type { CopyCheckJob } from "./rewards/copy.js";
 
 const boss = await startQueue();
 
@@ -35,6 +37,10 @@ await boss.work<ScoreJob, unknown, typeof workOptions>(QUEUES.score, workOptions
 
 await boss.work<RewardEvaluationJob>(QUEUES.rewardEvaluation, { batchSize: 1 }, async ([job]) => {
   if (job) await evaluateReward(job.data);
+});
+// One consumer: copy checks run one at a time, apart from the evaluations above.
+await boss.work<CopyCheckJob>(QUEUES.dailyPostCopy, { batchSize: 1 }, async ([job]) => {
+  if (job) await checkDailyPostCopy(job.data);
 });
 await boss.work<RewardRetrievalJob>(QUEUES.rewardRetrieval, { batchSize: 1 }, async ([job]) => {
   if (job) await retrieveEvidence(job.data);
