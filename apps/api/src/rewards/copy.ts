@@ -2,6 +2,7 @@ import {
   type CopyKey,
   copyKey,
   editCopyVerdict,
+  isCopyKey,
   quickCopyVerdict,
   type RewardFlag,
 } from "@hyphae/core";
@@ -14,7 +15,8 @@ import {
   rewardDecisions,
   rewardIntakes,
 } from "@hyphae/db";
-import { and, asc, between, eq, gt, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, between, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
+import { isoUs, readOnly } from "../pg.js";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
 import type { Decision } from "./evaluation.js";
@@ -32,65 +34,139 @@ const BPS = 10_000;
 
 const isDailyPost = (capture: unknown) => (capture as Capture).source === "organic_x_api";
 
+// Read in pages, earliest first, so the first match ends the scan without loading the history.
+const EARLIER_PAGE = 500;
+
 // The earlier week's earning daily post this one repeats, or null (MYCEL 1.4.0). Every daily
 // post of the community's earlier weeks counts, with no history cutoff, when it earned: its
 // latest decision that counted toward its week's allocation has points. Only posts whose stored
 // copy length (daily_posts.copy_length, copyKey's) could make them a copy at this threshold are
-// read; a change to copyNormalize needs those lengths recomputed.
+// read; a change to copyNormalize needs those lengths recomputed. The earliest match is the one.
 async function findEarlierCopy(
   tx: Db,
   communityId: string,
   before: Date,
   post: Post,
   thresholdBps: number,
+  pageSize: number,
 ): Promise<string | null> {
   const length = post.key.chars.length;
   if (length === 0) return null;
   const paid = sql`(select d.point_units from ${rewardDecisions} d where d.contribution_id = ${dailyPosts.contributionId} and d.affects_allocation order by d.revision desc limit 1)`;
-  const earlier = await tx
-    .select({ contributionId: dailyPosts.contributionId, text: contributions.text })
-    .from(dailyPosts)
-    .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
-    .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
-    .innerJoin(contributions, eq(contributions.id, dailyPosts.contributionId))
-    .where(
-      and(
-        eq(dailyPosts.communityId, communityId),
-        lte(epochs.closesAt, before),
-        between(
-          dailyPosts.copyLength,
-          Math.floor((length * thresholdBps) / BPS),
-          Math.ceil((length * BPS) / thresholdBps),
+  // The keyset in the database's own microseconds, so a page boundary never rounds.
+  let after: { acceptedAt: string; contributionId: string } | null = null;
+  for (;;) {
+    const page: { contributionId: string; acceptedAt: string; text: string }[] = await tx
+      .select({
+        contributionId: dailyPosts.contributionId,
+        acceptedAt: isoUs(rewardIntakes.acceptedAt),
+        text: contributions.text,
+      })
+      .from(dailyPosts)
+      .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
+      .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
+      .innerJoin(contributions, eq(contributions.id, dailyPosts.contributionId))
+      .where(
+        and(
+          eq(dailyPosts.communityId, communityId),
+          lte(epochs.closesAt, before),
+          between(
+            dailyPosts.copyLength,
+            Math.floor((length * thresholdBps) / BPS),
+            Math.ceil((length * BPS) / thresholdBps),
+          ),
+          sql`${paid} > 0`,
+          after
+            ? sql`(${rewardIntakes.acceptedAt}, ${dailyPosts.contributionId}) > (${after.acceptedAt}::timestamptz, ${after.contributionId}::uuid)`
+            : undefined,
         ),
-        sql`${paid} > 0`,
-      ),
-    )
-    .orderBy(asc(rewardIntakes.acceptedAt), asc(dailyPosts.contributionId));
-  const keys = earlier.map((e) => ({ contributionId: e.contributionId, key: copyKey(e.text) }));
-  return matchIn(post, keys, thresholdBps)?.contributionId ?? null;
+      )
+      .orderBy(asc(rewardIntakes.acceptedAt), asc(dailyPosts.contributionId))
+      .limit(pageSize);
+    for (const e of page) {
+      if (isCopyKey(post.key, copyKey(e.text), thresholdBps)) return e.contributionId;
+    }
+    const last: { acceptedAt: string; contributionId: string } | undefined = page[page.length - 1];
+    if (!last || page.length < pageSize) return null;
+    after = { acceptedAt: last.acceptedAt, contributionId: last.contributionId };
+  }
 }
 
-// A daily post's answer from findEarlierCopy, decided once under the community lock and stored:
-// the earlier weeks are closed, so it never changes, and later runs only read it.
-async function earlierCopyOf(
-  tx: Db,
-  now: Date,
-  input: { communityId: string; before: Date; post: Post; thresholdBps: number },
-  stored: { earlierCopyOf: string | null; earlierCopyCheckedAt: Date | null },
-): Promise<string | null> {
-  if (stored.earlierCopyCheckedAt) return stored.earlierCopyOf;
-  const found = await findEarlierCopy(
-    tx,
-    input.communityId,
-    input.before,
-    input.post,
-    input.thresholdBps,
-  );
-  await tx
+// Decides a daily post's cross-week copy answer and stores it, outside the community lock: the
+// earlier weeks are closed before its own week opened, so the history it reads is frozen and the
+// answer never changes; concurrent runs store the same answer once. The evaluation job runs it
+// before it begins a dispatch (evaluation.ts runEvaluation), and a daily post is never scored
+// without it (beginDispatch), so every decision the copy rule reads has its answer. Only an intake
+// captured from Organic reads daily_posts: other work never needs migration 0024.
+export async function settleEarlierCopy(
+  db: Db,
+  input: { communityId: string; contributionId: string },
+  pageSize = EARLIER_PAGE,
+): Promise<void> {
+  const answer = await readOnly(db, async (tx) => {
+    const [intake] = await tx
+      .select({
+        capture: rewardIntakes.capture,
+        epochId: rewardIntakes.epochId,
+        configId: rewardIntakes.configId,
+      })
+      .from(rewardIntakes)
+      .where(
+        and(
+          eq(rewardIntakes.communityId, input.communityId),
+          eq(rewardIntakes.contributionId, input.contributionId),
+        ),
+      );
+    if (!intake || !isDailyPost(intake.capture)) return undefined;
+    const [row] = await tx
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt, text: contributions.text })
+      .from(dailyPosts)
+      .innerJoin(contributions, eq(contributions.id, dailyPosts.contributionId))
+      .where(eq(dailyPosts.contributionId, input.contributionId));
+    if (!row || row.checkedAt) return undefined;
+    // The configuration the post was admitted under, as beginDispatch reads it.
+    const [epoch] = await tx
+      .select({ opensAt: epochs.opensAt })
+      .from(epochs)
+      .where(eq(epochs.id, intake.epochId));
+    const [config] = await tx
+      .select({ payload: rewardConfigs.payload })
+      .from(rewardConfigs)
+      .where(eq(rewardConfigs.id, intake.configId));
+    if (!epoch || !config) return undefined;
+    const payload = RewardConfigPayload.parse(config.payload);
+    if (!payload.copy || !payload.rubric.dailyPost) return undefined;
+    const post = { contributionId: input.contributionId, key: copyKey(row.text) };
+    return {
+      copyOf: await findEarlierCopy(
+        tx,
+        input.communityId,
+        epoch.opensAt,
+        post,
+        payload.copy.thresholdBps,
+        pageSize,
+      ),
+    };
+  });
+  if (!answer) return;
+  await db
     .update(dailyPosts)
-    .set({ earlierCopyOf: found, earlierCopyCheckedAt: now })
-    .where(eq(dailyPosts.contributionId, input.post.contributionId));
-  return found;
+    .set({ earlierCopyOf: answer.copyOf, earlierCopyCheckedAt: sql`now()` })
+    .where(
+      and(
+        eq(dailyPosts.contributionId, input.contributionId),
+        isNull(dailyPosts.earlierCopyCheckedAt),
+      ),
+    );
+}
+
+// Whether a daily post's cross-week answer is stored (beginDispatch's check, under the lock).
+export async function earlierCopySettled(tx: Db, contributionId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+    .from(dailyPosts)
+    .where(eq(dailyPosts.contributionId, contributionId));
+  return Boolean(row?.checkedAt);
 }
 
 const matchIn = (post: Post, earlier: readonly Post[], thresholdBps: number) =>
@@ -158,7 +234,7 @@ export async function reconcileCopies(
     )
     .orderBy(asc(rewardDecisions.revision));
   // The stored cross-week answers. Only daily posts read daily_posts, so a database without
-  // migration 0024 never does.
+  // migration 0024 never does. A daily post with a decision has one (beginDispatch).
   const dailyIds = acrossWeeks
     ? intakes.filter((i) => isDailyPost(i.capture)).map((i) => i.contributionId)
     : [];
@@ -198,16 +274,11 @@ export async function reconcileCopies(
     const post: Post = { contributionId, key: copyKey(text) };
     let original: Post | undefined;
     let earlierWeek = false;
-    const daily = isDailyPost(capture) ? stored.get(contributionId) : undefined;
-    if (daily) {
-      const copied = await earlierCopyOf(
-        tx,
-        now,
-        { communityId, before: epoch.opensAt, post, thresholdBps: rule.thresholdBps },
-        daily,
-      );
-      if (copied) original = { contributionId: copied, key: post.key };
-      earlierWeek = copied !== null;
+    // The stored answer only (settleEarlierCopy): no history is read under the lock.
+    const copied = isDailyPost(capture) ? stored.get(contributionId)?.earlierCopyOf : null;
+    if (copied) {
+      original = { contributionId: copied, key: post.key };
+      earlierWeek = true;
     }
     original ??= matchIn(post, keepers, rule.thresholdBps);
     if (!original) keepers.push(post);

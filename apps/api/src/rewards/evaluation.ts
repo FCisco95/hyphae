@@ -33,7 +33,7 @@ import {
   routeFor,
 } from "../scoring/scorers.js";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
-import { reconcileCopies } from "./copy.js";
+import { earlierCopySettled, reconcileCopies, settleEarlierCopy } from "./copy.js";
 import { dailyReach, reachLine, withReach } from "./daily-posts.js";
 import { baseOf } from "./decisions.js";
 import { type Capture, type RewardIntake, scoreAfterOf } from "./intake.js";
@@ -217,6 +217,16 @@ export async function beginDispatch(
     const scoreAfter = scoreAfterOf(intake.capture);
     if (scoreAfter && now.getTime() < scoreAfter.getTime()) {
       return { status: "not_ready", reason: "waiting_for_reach" };
+    }
+    // Nor is it scored before its cross-week copy answer is stored (copy.ts settleEarlierCopy,
+    // which runEvaluation runs outside this lock), so the copy rule never reads history here.
+    if (
+      payload.copy &&
+      payload.rubric.dailyPost &&
+      (intake.capture as Capture).source === "organic_x_api" &&
+      !(await earlierCopySettled(tx, contributionId))
+    ) {
+      return { status: "not_ready", reason: "waiting_for_copy_check" };
     }
     const { promptVersion } = payload.scoring;
     const scorers = engineFor(deps, promptVersion)?.registry;
@@ -717,6 +727,13 @@ export async function runEvaluation(
   input: { communityId: string; target: EvaluationTarget },
   deps: EvaluationDeps,
 ): Promise<RunResult> {
+  // A daily post's cross-week copy answer, decided before the lock is taken (copy.ts).
+  if ("contributionId" in input.target) {
+    await settleEarlierCopy(db, {
+      communityId: input.communityId,
+      contributionId: input.target.contributionId,
+    });
+  }
   const begun = await beginDispatch(
     db,
     { communityId: input.communityId, target: input.target, model: deps.model },

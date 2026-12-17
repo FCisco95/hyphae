@@ -23,6 +23,7 @@ import { epochCommitments } from "../payout/commitments.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
 import { closeEpoch } from "./close.js";
 import { buildRewardConfigPayload, type Clock, setRewardIntakePaused } from "./config.js";
+import { settleEarlierCopy } from "./copy.js";
 import {
   addDailyPostReach,
   admitDailyPost,
@@ -666,6 +667,67 @@ describe("scoring a daily post", () => {
     expect((await s.status(r.body.contribution_id, WEEK - MIN))?.state).toBe("pending");
     const after = await s.status(r.body.contribution_id, WEEK + MIN);
     expect(after).toMatchObject({ state: "unscored", score: null, epoch_index: 1 });
+  });
+
+  it("finds the earliest earning original in any page of the earlier weeks", async () => {
+    const s = await lane();
+    const texts = [
+      "Day 1 on $MYCEL: wrote the onboarding FAQ in French and posted it in the group chat.",
+      "Day 2 on $MYCEL: tested the claim flow on Android, the confirm button sits off screen.",
+      "Day 3 on $MYCEL: compared the fee router with two other launchpads and shared notes.",
+    ];
+    const week1 = [];
+    for (const [i, text] of texts.entries()) {
+      const r = admitted(await s.admit(request((i + 1) * HOUR, { text }), (i + 1) * HOUR + MIN));
+      await s.evaluate(r.body.contribution_id, (i + 1) * HOUR + MIN + DAY, model(80));
+      week1.push(r.body.contribution_id);
+    }
+    const [epoch1] = await t.db
+      .select({ id: rewardIntakes.epochId })
+      .from(rewardIntakes)
+      .where(eq(rewardIntakes.contributionId, week1[0] as string));
+    await closeEpoch(
+      t.db,
+      { communityId: s.community.id, epochId: epoch1?.id as string },
+      { clock: clockAt(WEEK) },
+    );
+    const copy = admitted(
+      await s.admit(request(WEEK + HOUR, { text: texts[2] as string }), WEEK + HOUR + MIN),
+    );
+    // One row a page: the original is on the third.
+    await settleEarlierCopy(
+      t.db,
+      { communityId: s.community.id, contributionId: copy.body.contribution_id },
+      1,
+    );
+    const [row] = await t.db
+      .select({ copyOf: dailyPosts.earlierCopyOf })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, copy.body.contribution_id));
+    expect(row?.copyOf).toBe(week1[2]);
+    await s.evaluate(copy.body.contribution_id, WEEK + HOUR + MIN + DAY, model(80));
+    expect((await s.status(copy.body.contribution_id, WEEK + 2 * DAY))?.score?.points).toBe("0");
+  });
+
+  it("is scored only once its cross-week copy answer is stored, which the job decides first", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const id = r.body.contribution_id;
+    const after = HOUR + MIN + DAY;
+    expect(
+      await beginDispatch(
+        t.db,
+        { communityId: s.community.id, target: { contributionId: id }, model: "m" },
+        { clock: clockAt(after) },
+      ),
+    ).toEqual({ status: "not_ready", reason: "waiting_for_copy_check" });
+    expect((await s.evaluate(id, after, model(80))).status).toBe("completed");
+    const [row] = await t.db
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt, copyOf: dailyPosts.earlierCopyOf })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, id));
+    expect(row?.checkedAt).toBeInstanceOf(Date);
+    expect(row?.copyOf).toBeNull();
   });
 
   it("leaves every other contribution exactly as before: no wait, no reach", async () => {

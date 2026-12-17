@@ -11,6 +11,7 @@ import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
+import { settleEarlierCopy } from "./copy.js";
 import { admitDailyPost, type QueueEvaluationIn } from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
@@ -218,5 +219,34 @@ describe("a daily post and its evaluation job commit together", () => {
     const retry = await send(a, c.id, req, inTx);
     if (retry.status !== 201) throw new Error(JSON.stringify(retry));
     expect(await jobsFor(retry.body.contribution_id)).toHaveLength(1);
+  });
+});
+
+describe("the cross-week copy answer", () => {
+  it("is decided without the community lock, so a long history never holds up reward writes", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request());
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    let locked!: () => void;
+    const held = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let released = false;
+    const holder = b.transaction(async (tx) => {
+      await tx.execute(sql`select id from communities where id = ${c.id} for no key update`);
+      locked();
+      await tx.execute(sql`select pg_sleep(2)`);
+      released = true;
+    });
+    await held;
+    await settleEarlierCopy(a, { communityId: c.id, contributionId: r.body.contribution_id });
+    // Settled while the other writer still held the lock.
+    expect(released).toBe(false);
+    await holder;
+    const [row] = await a
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+    expect(row?.checkedAt).toBeInstanceOf(Date);
   });
 });
