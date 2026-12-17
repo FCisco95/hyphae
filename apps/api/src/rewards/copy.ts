@@ -17,7 +17,7 @@ import {
 } from "@hyphae/db";
 import { and, asc, between, eq, gt, inArray, isNull, lte, sql } from "drizzle-orm";
 import { isoUs, readOnly } from "../pg.js";
-import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
+import { dbClock, RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
 import type { Decision } from "./evaluation.js";
 import type { Capture } from "./intake.js";
@@ -94,14 +94,17 @@ async function findEarlierCopy(
 
 // Decides a daily post's cross-week copy answer and stores it, outside the community lock: the
 // earlier weeks are closed before its own week opened, so the history it reads is frozen and the
-// answer never changes; concurrent runs store the same answer once. The evaluation job runs it
-// before it begins a dispatch (evaluation.ts runEvaluation), and a daily post is never scored
-// without it (beginDispatch), so every decision the copy rule reads has its answer. Only an intake
-// captured from Organic reads daily_posts: other work never needs migration 0024.
+// answer never changes; concurrent runs store the same answer once. The daily-post route starts
+// it right after admission, apart from the scoring queue (integrations/daily-posts.ts); the
+// evaluation job runs it again before it begins a dispatch, as a fallback (evaluation.ts
+// runEvaluation), and a daily post is never scored without it (beginDispatch), so every decision
+// the copy rule reads has its answer. A post whose week has closed can no longer be scored, so no
+// history is read for it. Only an intake captured from Organic reads daily_posts: other work never
+// needs migration 0024.
 export async function settleEarlierCopy(
   db: Db,
   input: { communityId: string; contributionId: string },
-  pageSize = EARLIER_PAGE,
+  deps: RewardDeps & { pageSize?: number } = {},
 ): Promise<void> {
   const answer = await readOnly(db, async (tx) => {
     const [intake] = await tx
@@ -126,14 +129,17 @@ export async function settleEarlierCopy(
     if (!row || row.checkedAt) return undefined;
     // The configuration the post was admitted under, as beginDispatch reads it.
     const [epoch] = await tx
-      .select({ opensAt: epochs.opensAt })
+      .select({ opensAt: epochs.opensAt, closesAt: epochs.closesAt })
       .from(epochs)
       .where(eq(epochs.id, intake.epochId));
+    if (!epoch) return undefined;
+    const now = await (deps.clock ?? dbClock)(tx, input.communityId);
+    if (now.getTime() >= epoch.closesAt.getTime()) return undefined;
     const [config] = await tx
       .select({ payload: rewardConfigs.payload })
       .from(rewardConfigs)
       .where(eq(rewardConfigs.id, intake.configId));
-    if (!epoch || !config) return undefined;
+    if (!config) return undefined;
     const payload = RewardConfigPayload.parse(config.payload);
     if (!payload.copy || !payload.rubric.dailyPost) return undefined;
     const post = { contributionId: input.contributionId, key: copyKey(row.text) };
@@ -144,7 +150,7 @@ export async function settleEarlierCopy(
         epoch.opensAt,
         post,
         payload.copy.thresholdBps,
-        pageSize,
+        deps.pageSize ?? EARLIER_PAGE,
       ),
     };
   });

@@ -42,10 +42,19 @@ beforeEach(() => {
   refuseJob = false;
 });
 
+// Work the service runs after its answer (the cross-week copy check), awaited by the tests.
+let background: Promise<unknown>[] = [];
+beforeEach(() => {
+  background = [];
+});
+
 // The queue insert runs in the admission's own transaction: it sees the rows it is queued for.
 const service = () =>
   dailyPostService(t.db, {
     clock: async () => NOW,
+    background: (work) => {
+      background.push(work);
+    },
     queue: async (tx, job, startAfter) => {
       const [own] = await tx
         .select({ id: dailyPosts.id })
@@ -165,6 +174,14 @@ describe("the daily-post routes with the switch on", () => {
       .from(dailyPosts)
       .where(eq(dailyPosts.contributionId, body.contribution_id));
     expect(row?.response).toEqual(body);
+    // After answering, the post's cross-week copy answer is settled apart from the scoring queue.
+    expect(background).toHaveLength(1);
+    await Promise.all(background);
+    const [checked] = await t.db
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, body.contribution_id));
+    expect(checked?.checkedAt).toBeInstanceOf(Date);
   });
 
   it.each([

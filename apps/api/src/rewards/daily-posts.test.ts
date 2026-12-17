@@ -38,6 +38,7 @@ import {
 import { beginDispatch, runEvaluation } from "./evaluation.js";
 import { admitContribution } from "./intake.js";
 import { strandedWork } from "./recovery.js";
+import { nominate } from "./slots.js";
 import { createTestDb, rubric as plainRubric, seedRewardLane, T0 } from "./test-db.js";
 
 const MIN = 60_000;
@@ -698,7 +699,7 @@ describe("scoring a daily post", () => {
     await settleEarlierCopy(
       t.db,
       { communityId: s.community.id, contributionId: copy.body.contribution_id },
-      1,
+      { clock: clockAt(WEEK + HOUR + 2 * MIN), pageSize: 1 },
     );
     const [row] = await t.db
       .select({ copyOf: dailyPosts.earlierCopyOf })
@@ -707,6 +708,51 @@ describe("scoring a daily post", () => {
     expect(row?.copyOf).toBe(week1[2]);
     await s.evaluate(copy.body.contribution_id, WEEK + HOUR + MIN + DAY, model(80));
     expect((await s.status(copy.body.contribution_id, WEEK + 2 * DAY))?.score?.points).toBe("0");
+  });
+
+  it("never scans history for a post whose week has closed", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    await settleEarlierCopy(
+      t.db,
+      { communityId: s.community.id, contributionId: r.body.contribution_id },
+      { clock: clockAt(WEEK + MIN) },
+    );
+    const [row] = await t.db
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+    expect(row?.checkedAt).toBeNull();
+  });
+
+  it("settles the answer for a nomination's contribution too", async () => {
+    const s = await lane();
+    const r = admitted(await s.admit(request(HOUR), HOUR + MIN));
+    const [post] = await t.db
+      .select({ memberId: dailyPosts.memberId })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+    const nominated = await nominate(
+      t.db,
+      {
+        communityId: s.community.id,
+        memberId: post?.memberId as string,
+        contributionId: r.body.contribution_id,
+        idempotencyKey: randomUUID(),
+      },
+      { clock: clockAt(2 * HOUR) },
+    );
+    if (nominated.status !== "nominated") throw new Error(nominated.status);
+    await runEvaluation(
+      t.db,
+      { communityId: s.community.id, target: { nominationId: nominated.nomination.id } },
+      { model: "test:fake", call: model().call, horizonMs: 5 * MIN, clock: clockAt(3 * HOUR) },
+    );
+    const [row] = await t.db
+      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
+    expect(row?.checkedAt).toBeInstanceOf(Date);
   });
 
   it("is scored only once its cross-week copy answer is stored, which the job decides first", async () => {
