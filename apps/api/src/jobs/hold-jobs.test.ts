@@ -28,13 +28,17 @@ vi.mock("./queue.js", () => ({
     dailyPostCopy: "daily-post-copy",
   },
   boss: {
-    send: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
-      if (queue === "daily-post-copy" && options?.singletonKey === m.failCopySend) {
-        throw new Error("queue down");
-      }
+    send: async (queue: string, data: unknown, options?: unknown) => {
       m.sent.push({ queue, data });
       m.options.push(options);
       return "job";
+    },
+    // The sweep's copy-check re-send: insert, or raise the waiting job's priority.
+    upsert: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
+      if (options?.singletonKey === m.failCopySend) throw new Error("queue down");
+      m.sent.push({ queue, data });
+      m.options.push({ upsert: options });
+      return { jobs: ["job"], updated: 0, inserted: 1 };
     },
   },
 }));
@@ -149,8 +153,8 @@ describe("hold-check jobs", () => {
       { queue: "daily-post-copy", data: k2 },
     ]);
     expect(m.options.slice(1)).toEqual([
-      { singletonKey: "k1", priority: 1 },
-      { singletonKey: "k2", priority: 0 },
+      { upsert: { singletonKey: "k1", priority: 1 } },
+      { upsert: { singletonKey: "k2", priority: 0 } },
     ]);
   });
 

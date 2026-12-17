@@ -5,6 +5,7 @@ import {
   contributions,
   dailyPostReach,
   dailyPosts,
+  epochs,
   members,
   organicMembers,
   rewardDecisions,
@@ -840,6 +841,44 @@ describe("scoring a daily post", () => {
     expect(row).toEqual({ copyOf: week1[2], scannedTo: week1[1] });
     await s.evaluate(copy.body.contribution_id, WEEK + HOUR + MIN + DAY, model(80));
     expect((await s.status(copy.body.contribution_id, WEEK + 2 * DAY))?.score?.points).toBe("0");
+  });
+
+  it("bounds each part by posts walked, not by posts that could be copies", async () => {
+    const s = await lane();
+    // Week 1: three earning posts, none of a length that could make the week-2 post their copy.
+    for (const [i, extra] of ["", " ".padEnd(60, "x"), " ".padEnd(120, "y")].entries()) {
+      const text = `Week one, day ${i} on $MYCEL: ran the claim flow on a phone.${extra}`;
+      const r = admitted(await s.admit(request((i + 1) * HOUR, { text }), (i + 1) * HOUR + MIN));
+      await s.evaluate(r.body.contribution_id, (i + 1) * HOUR + MIN + DAY, model(80));
+    }
+    const [epoch1] = await t.db
+      .select({ id: epochs.id })
+      .from(epochs)
+      .where(eq(epochs.communityId, s.community.id))
+      .orderBy(asc(epochs.opensAt))
+      .limit(1);
+    await closeEpoch(
+      t.db,
+      { communityId: s.community.id, epochId: epoch1?.id as string },
+      { clock: clockAt(WEEK) },
+    );
+    const post = admitted(
+      await s.admit(
+        request(WEEK + HOUR, {
+          text: "A long write-up on $MYCEL: ".padEnd(400, "z"),
+        }),
+        WEEK + HOUR + MIN,
+        { check: false },
+      ),
+    );
+    // Two posts a part: the first part walks two and hands on, the second walks the last and
+    // finds the end.
+    expect(
+      await s.copyCheck(post.body.contribution_id, WEEK + HOUR + 2 * MIN, {
+        pageSize: 1,
+        pagesPerJob: 2,
+      }),
+    ).toEqual(["continued", "stored"]);
   });
 
   it("stores the answer only together with the evaluation it queues, and stops when told to", async () => {

@@ -42,8 +42,10 @@ export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
     priority,
     db: submissionQueueDb(tx),
   });
+// The sweep's re-send inserts the job, or raises the waiting one's priority once its post is due
+// (upsert edits a created or retry job in place; the priority only ever rises with time).
 export const sendCopyCheck = (job: CopyCheckJob, priority: number) =>
-  boss.send(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId, priority });
+  boss.upsert(QUEUES.dailyPostCopy, job, { singletonKey: job.contributionId, priority });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

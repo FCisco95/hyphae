@@ -59,7 +59,7 @@ ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_community_id_commu
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_member_id_members_id_fk" FOREIGN KEY ("member_id") REFERENCES "public"."members"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_post_reach_measured" ON "daily_post_reach" USING btree ("daily_post_id","measured_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_key" ON "daily_posts" USING btree ("community_id","idempotency_key");--> statement-breakpoint
-CREATE INDEX "daily_posts_copy_length" ON "daily_posts" USING btree ("community_id","copy_length");--> statement-breakpoint
+CREATE INDEX "daily_posts_order" ON "daily_posts" USING btree ("community_id","created_at","contribution_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_contribution" ON "daily_posts" USING btree ("contribution_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_member_day" ON "daily_posts" USING btree ("member_id","local_date");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_x_post" ON "daily_posts" USING btree ("community_id","x_post_id");--> statement-breakpoint

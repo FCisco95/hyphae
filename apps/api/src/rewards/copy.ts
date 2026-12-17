@@ -7,6 +7,7 @@ import {
   type RewardFlag,
 } from "@hyphae/core";
 import {
+  communities,
   contributions,
   type Db,
   dailyPosts,
@@ -16,7 +17,7 @@ import {
   rewardIntakes,
   rewardNominations,
 } from "@hyphae/db";
-import { and, asc, between, eq, gt, inArray, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, asc, between, eq, gt, inArray, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { dbClock, RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { copyCheckPriority } from "./daily-posts.js";
 import { appendCorrectionIn, baseOf, COPY_ACTOR } from "./decisions.js";
@@ -43,20 +44,22 @@ const isDailyPost = (capture: unknown) => (capture as Capture).source === "organ
 // window around the daily post, so the work stays bounded.
 const editCap = (a: Post, b: Post) => (a.daily || b.daily ? Number.POSITIVE_INFINITY : undefined);
 
-// Rows a page, and pages one copy-check job reads before it hands the rest to a fresh job, so one
-// job's work is bounded and a post near its deadline waits for one part of a scan at most.
+// Daily posts a page, and pages one copy-check job reads before it hands the rest to a fresh job:
+// a page walks at most EARLIER_PAGE posts of the community's index in admission order, whatever
+// share of them could be copies, so one job's work is bounded and the whole history is read once.
 const EARLIER_PAGE = 500;
 const PAGES_PER_JOB = 4;
 
 type Scan = { copyOf: string | null } | { scannedTo: string };
 
 // The earlier weeks' earning daily post this one repeats (MYCEL 1.4.0), read after `from` (the
-// last post an earlier job compared, or null) in acceptance order, at most `pages` pages. Every
-// daily post of the community's earlier weeks counts, with no history cutoff, when it earned: its
-// latest decision that counted toward its week's allocation has points. Only posts whose stored
-// copy length (daily_posts.copy_length, copyKey's) could make them a copy at this threshold are
-// read; a change to copyNormalize needs those lengths recomputed. The earliest match is the one.
-// Those weeks closed before this post's week opened, so what is read here never changes.
+// last post an earlier job read, or null) in admission order (daily_posts.created_at, which is
+// the intake's accepted_at, then contribution id), at most `pages` pages. Every daily post of the
+// community's earlier weeks counts, with no history cutoff, when it earned: its latest decision
+// that counted toward its week's allocation has points. Only posts whose stored copy length
+// (daily_posts.copy_length, copyKey's) could make them a copy at this threshold are compared; a
+// change to copyNormalize needs those lengths recomputed. The earliest match is the one. Those
+// weeks closed before this post's week opened, so what is read here never changes.
 async function scanEarlier(
   tx: Db,
   communityId: string,
@@ -72,16 +75,36 @@ async function scanEarlier(
   let after = from;
   for (let read = 0; read < limits.pages; read++) {
     limits.signal?.throwIfAborted();
-    // The keyset read from the database itself, so a page boundary never rounds.
-    const page: { contributionId: string; text: string }[] = await tx
-      .select({ contributionId: rewardIntakes.contributionId, text: contributions.text })
+    // The page: the next posts in admission order, read from the index alone. The keyset is
+    // the stored post's own row, so a page boundary never rounds.
+    const walked = await tx
+      .select({ contributionId: dailyPosts.contributionId })
+      .from(dailyPosts)
+      .where(
+        and(
+          eq(dailyPosts.communityId, communityId),
+          lt(dailyPosts.createdAt, before),
+          after
+            ? sql`(${dailyPosts.createdAt}, ${dailyPosts.contributionId}) > (select p.created_at, p.contribution_id from ${dailyPosts} p where p.contribution_id = ${after}::uuid)`
+            : undefined,
+        ),
+      )
+      .orderBy(asc(dailyPosts.createdAt), asc(dailyPosts.contributionId))
+      .limit(limits.pageSize);
+    if (walked.length === 0) return { copyOf: null };
+    // Of those, the ones that could be this post's original.
+    const candidates = await tx
+      .select({ contributionId: dailyPosts.contributionId, text: contributions.text })
       .from(dailyPosts)
       .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
       .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
       .innerJoin(contributions, eq(contributions.id, dailyPosts.contributionId))
       .where(
         and(
-          eq(dailyPosts.communityId, communityId),
+          inArray(
+            dailyPosts.contributionId,
+            walked.map((w) => w.contributionId),
+          ),
           lte(epochs.closesAt, before),
           between(
             dailyPosts.copyLength,
@@ -89,22 +112,19 @@ async function scanEarlier(
             Math.ceil((length * BPS) / thresholdBps),
           ),
           sql`${paid} > 0`,
-          after
-            ? sql`(${rewardIntakes.acceptedAt}, ${rewardIntakes.contributionId}) > (select c.accepted_at, c.contribution_id from ${rewardIntakes} c where c.contribution_id = ${after}::uuid)`
-            : undefined,
         ),
-      )
-      .orderBy(asc(rewardIntakes.acceptedAt), asc(rewardIntakes.contributionId))
-      .limit(limits.pageSize);
-    for (const e of page) {
-      const earlier: Post = { contributionId: e.contributionId, key: copyKey(e.text), daily: true };
+      );
+    const textOf = new Map(candidates.map((c) => [c.contributionId, c.text]));
+    for (const { contributionId } of walked) {
+      const text = textOf.get(contributionId);
+      if (text === undefined) continue;
+      const earlier: Post = { contributionId, key: copyKey(text), daily: true };
       if (isCopyKey(post.key, earlier.key, thresholdBps, editCap(post, earlier))) {
-        return { copyOf: e.contributionId };
+        return { copyOf: contributionId };
       }
     }
-    const last = page[page.length - 1];
-    if (!last || page.length < limits.pageSize) return { copyOf: null };
-    after = last.contributionId;
+    if (walked.length < limits.pageSize) return { copyOf: null };
+    after = (walked[walked.length - 1] as { contributionId: string }).contributionId;
   }
   return { scannedTo: after as string };
 }
@@ -133,7 +153,7 @@ export type CopyCheckResult = "stored" | "continued" | "skipped";
 // The copy-check job (queued in the admission's transaction, and again by the recovery sweep),
 // outside the community lock and apart from scoring: a daily post is never scored without its
 // answer (beginDispatch), and the scoring job never reads history itself. Each run reads a
-// bounded part of the earlier weeks from where the last one stopped, in one transaction with
+// bounded part of the earlier weeks from where the last one stopped, in one short transaction with
 // the post's row locked, so runs of one post never overlap and progress is never lost:
 // - a copy found, or the history read to its end: the answer is stored, and the evaluation it
 //   held back is queued at the post's scoreAfter in the same transaction, so a post admitted in
@@ -150,6 +170,11 @@ export async function runCopyCheck(
   deps: CopyCheckDeps,
 ): Promise<CopyCheckResult> {
   return db.transaction(async (tx) => {
+    // No statement and no lock wait runs long, whatever the history or the load.
+    await tx.execute(sql`set local statement_timeout = '30s'`);
+    await tx.execute(sql`set local lock_timeout = '30s'`);
+    // The post's row, so runs of one post never overlap. NO KEY UPDATE: a reach snapshot's insert
+    // (its foreign key's KEY SHARE, under the community lock) never waits on a run.
     const [row] = await tx
       .select({
         id: dailyPosts.id,
@@ -163,7 +188,7 @@ export async function runCopyCheck(
           eq(dailyPosts.contributionId, job.contributionId),
         ),
       )
-      .for("update");
+      .for("no key update");
     if (!row || row.checkedAt) return "skipped";
     const [intake] = await tx
       .select({
@@ -209,6 +234,8 @@ export async function runCopyCheck(
         signal: deps.signal,
       },
     );
+    // A run past its expiry writes nothing: the retry resumes from the stored progress.
+    deps.signal?.throwIfAborted();
     if ("scannedTo" in scan) {
       await tx
         .update(dailyPosts)
@@ -221,6 +248,13 @@ export async function runCopyCheck(
       .update(dailyPosts)
       .set({ earlierCopyOf: scan.copyOf, earlierCopyCheckedAt: sql`now()` })
       .where(eq(dailyPosts.id, row.id));
+    // The target is chosen under the community lock, where nominations are made (slots.ts): a
+    // nomination made before is queued here, one made after finds the answer stored.
+    await tx
+      .select({ id: communities.id })
+      .from(communities)
+      .where(eq(communities.id, job.communityId))
+      .for("no key update");
     const nominations = await tx
       .select({ id: rewardNominations.id, state: rewardNominations.state })
       .from(rewardNominations)

@@ -12,7 +12,12 @@ import { sha256Hex } from "../integrations/hmac.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
 import { runCopyCheck } from "./copy.js";
-import { admitDailyPost, type QueueCopyCheckIn, type QueueEvaluationIn } from "./daily-posts.js";
+import {
+  addDailyPostReach,
+  admitDailyPost,
+  type QueueCopyCheckIn,
+  type QueueEvaluationIn,
+} from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
 if (!url) throw new Error("Use disposable test:pg runner");
@@ -252,8 +257,15 @@ describe("a daily post's copy-check job", () => {
     const jobs = await boss.findJobs(queue, { data: job });
     expect(jobs.map((j) => j.data)).toEqual([job]);
     const again = () => boss.send(queue, job, { singletonKey: job.contributionId });
-    // The recovery sweep sends it again while the first still waits: pg-boss keeps one.
+    // A second insert while the first still waits: pg-boss keeps one.
     expect(await again()).toBeNull();
+    // The sweep's upsert (jobs/reward-send.ts sendCopyCheck) raises the waiting job's priority
+    // once its post is due, in place.
+    expect(
+      await boss.upsert(queue, job, { singletonKey: job.contributionId, priority: 1 }),
+    ).toMatchObject({ updated: 1, inserted: 0 });
+    const [raised] = await boss.findJobs(queue, { data: job });
+    expect((raised as { priority?: number } | undefined)?.priority).toBe(1);
     // Once it runs, the next part may wait behind it, and only one.
     const [running] = await boss.fetch(queue);
     expect(running?.data).toEqual(job);
@@ -288,32 +300,59 @@ describe("the cross-week copy answer", () => {
     expect(results.sort()).toEqual(["skipped", "stored"]);
   });
 
-  it("is decided without the community lock, so a long history never holds up reward writes", async () => {
-    const c = await community();
-    const r = await send(a, c.id, request());
-    if (r.status !== 201) throw new Error(JSON.stringify(r));
+  // Another reward writer holds `lock` on a row for two seconds; `released` turns true after.
+  const holdFor2s = (lock: ReturnType<typeof sql>) => {
     let locked!: () => void;
     const held = new Promise<void>((resolve) => {
       locked = resolve;
     });
-    let released = false;
+    const state = { released: false };
     const holder = b.transaction(async (tx) => {
-      await tx.execute(sql`select id from communities where id = ${c.id} for no key update`);
+      await tx.execute(lock);
       locked();
       await tx.execute(sql`select pg_sleep(2)`);
-      released = true;
+      state.released = true;
     });
-    await held;
+    return { held, holder, state };
+  };
+
+  it("chooses its evaluation target under the community lock, where nominations are made", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request());
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const h = holdFor2s(sql`select id from communities where id = ${c.id} for no key update`);
+    await h.held;
     expect(
       await runCopyCheck(a, { communityId: c.id, contributionId: r.body.contribution_id }, fakes),
     ).toBe("stored");
-    // Settled while the other writer still held the lock.
-    expect(released).toBe(false);
-    await holder;
-    const [row] = await a
-      .select({ checkedAt: dailyPosts.earlierCopyCheckedAt })
-      .from(dailyPosts)
-      .where(eq(dailyPosts.contributionId, r.body.contribution_id));
-    expect(row?.checkedAt).toBeInstanceOf(Date);
+    // It waited for the other writer: a nomination committed before it is seen.
+    expect(h.state.released).toBe(true);
+    await h.holder;
+  });
+
+  it("never holds up a reach snapshot, which takes the community lock first", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request());
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    // The lock a copy-check run holds on the post's row for its whole transaction.
+    const h = holdFor2s(
+      sql`select id from daily_posts where contribution_id = ${r.body.contribution_id} for no key update`,
+    );
+    await h.held;
+    const reach = await addDailyPostReach(a, {
+      communityId: c.id,
+      contributionId: r.body.contribution_id,
+      snapshot: {
+        impressions: 10,
+        likes: 1,
+        reposts: 0,
+        replies: 0,
+        measured_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+    });
+    expect(reach.status).toBe(200);
+    // Taken while the run's lock was still held.
+    expect(h.state.released).toBe(false);
+    await h.holder;
   });
 });

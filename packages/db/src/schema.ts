@@ -1407,7 +1407,7 @@ export const dailyPosts = pgTable(
     // The first answer, returned again for the same request.
     response: jsonb("response").notNull(),
     // The text's length as the copy rule compares it (core copy-match.ts copyKey), so a later
-    // week's post is compared only with earlier posts long enough to be its copy.
+    // week's post is compared only with earlier posts whose length could make it their copy.
     copyLength: integer("copy_length").notNull(),
     // The earlier week's earning daily post this one repeats, decided once by the copy-check job
     // (rewards/copy.ts runCopyCheck): those weeks are closed, so the answer never changes. Null
@@ -1417,14 +1417,16 @@ export const dailyPosts = pgTable(
       withTimezone: true,
       precision: 3,
     }),
-    // How far the copy check has read the earlier weeks, in acceptance order: the last daily post
-    // it compared. Each job reads a bounded part and the next one resumes here.
+    // How far the copy check has read the earlier weeks, in admission order (created_at, then
+    // contribution): the last daily post it read. Each job reads a bounded part and the next one
+    // resumes here.
     earlierCopyScannedTo: uuid("earlier_copy_scanned_to").references(() => contributions.id),
     createdAt: createdAt(),
   },
   (t) => [
     uniqueIndex("daily_posts_key").on(t.communityId, t.idempotencyKey),
-    index("daily_posts_copy_length").on(t.communityId, t.copyLength),
+    // The copy check walks a community's daily posts in admission order, a bounded part at a time.
+    index("daily_posts_order").on(t.communityId, t.createdAt, t.contributionId),
     uniqueIndex("daily_posts_contribution").on(t.contributionId),
     uniqueIndex("daily_posts_member_day").on(t.memberId, t.localDate),
     uniqueIndex("daily_posts_x_post").on(t.communityId, t.xPostId),

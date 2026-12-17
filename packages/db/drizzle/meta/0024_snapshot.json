@@ -1,5 +1,5 @@
 {
-  "id": "ced8f3e7-909a-4617-8bdb-c510dccab2bf",
+  "id": "93da6076-2402-4eaa-8fe4-78401a92ef38",
   "prevId": "d1a83e53-a540-496a-a5f4-f2eecc1d4093",
   "version": "7",
   "dialect": "postgresql",
@@ -487,8 +487,8 @@
           "method": "btree",
           "with": {}
         },
-        "daily_posts_copy_length": {
-          "name": "daily_posts_copy_length",
+        "daily_posts_order": {
+          "name": "daily_posts_order",
           "columns": [
             {
               "expression": "community_id",
@@ -497,7 +497,13 @@
               "nulls": "last"
             },
             {
-              "expression": "copy_length",
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "contribution_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
