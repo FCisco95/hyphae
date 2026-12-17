@@ -143,8 +143,6 @@ async function lane(payload = dailyPayload) {
       handedOn.push({ job, priority });
       return `copy-${handedOn.length}`;
     },
-    // Every run here still holds its job (jobs/claim.ts is tested on real pg-boss).
-    settleClaim: async () => true,
     ...extra,
   });
   // The copy-check job and every part it hands on, run as the worker would.
@@ -939,22 +937,6 @@ describe("scoring a daily post", () => {
         { check: false },
       ),
     );
-    // A part whose job claim went away stores no progress: the next attempt walks the same posts.
-    const scannedTo = async () =>
-      (
-        await t.db
-          .select({ to: dailyPosts.earlierCopyScannedTo })
-          .from(dailyPosts)
-          .where(eq(dailyPosts.contributionId, post.body.contribution_id))
-      )[0]?.to;
-    await expect(
-      s.copyCheck(post.body.contribution_id, WEEK + HOUR + 2 * MIN, {
-        pageSize: 1,
-        pagesPerJob: 2,
-        settleClaim: async () => false,
-      }),
-    ).rejects.toThrow(/no longer holds its job/);
-    expect(await scannedTo()).toBeNull();
     // Two posts a part: the first part walks two and hands on, the second walks the last and
     // finds the end.
     expect(
@@ -989,23 +971,6 @@ describe("scoring a daily post", () => {
     // A job past its expiry stops before reading and leaves nothing behind.
     await expect(s.copyCheck(id, 2 * HOUR, { signal: AbortSignal.abort() })).rejects.toThrow();
     expect(await checked()).toBeNull();
-    // So does a run whose job claim went away (expired, or held by a newer attempt), even when
-    // nothing aborted it: its writes never commit beside a job that runs again.
-    const settled: unknown[] = [];
-    await expect(
-      s.copyCheck(id, 2 * HOUR, {
-        settleClaim: async (tx) => {
-          settled.push(tx);
-          return false;
-        },
-      }),
-    ).rejects.toThrow(/no longer holds its job/);
-    expect(settled).toHaveLength(1);
-    expect(await checked()).toBeNull();
-    // That run had queued its evaluation (this fake queue records it outside the transaction);
-    // the real insert rolled back with the rest.
-    expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);
-    s.sent.length = 0;
     expect(await s.copyCheck(id, 2 * HOUR)).toEqual(["stored"]);
     expect(await checked()).toBeInstanceOf(Date);
     expect(s.sent.map((x) => x.job.target)).toEqual([{ contributionId: id }]);

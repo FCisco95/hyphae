@@ -150,12 +150,9 @@ export interface CopyCheckJob {
 export interface CopyCheckDeps extends RewardDeps {
   pageSize?: number;
   pagesPerJob?: number;
-  // pg-boss's signal: a job past its expiry stops between pages and its transaction rolls back.
+  // pg-boss's signal: a job past its expiry stops between pages, before it writes, and its
+  // transaction rolls back. It is an early stop, not a guarantee (below).
   signal?: AbortSignal | undefined;
-  // Settles this run's queue claim in its transaction, last (jobs/claim.ts settleClaimIn): true
-  // when the run still held it, and the job's completion then commits with the writes. False when
-  // the claim went away (expiry, a newer attempt): the run throws and writes nothing.
-  settleClaim: (tx: Db) => Promise<boolean>;
   // Both insert in this job's transaction (jobs/reward-send.ts sendEvaluationIn, sendCopyCheckIn).
   sendEvaluationIn: (
     tx: Db,
@@ -179,8 +176,12 @@ export type CopyCheckResult = "stored" | "continued" | "skipped";
 //   instead then. Duplicate evaluations are harmless: the dispatch rows make them idempotent;
 // - more to read: the progress is stored and the next job queued, together. A null from the
 //   queue means one is already waiting for this post, and it resumes from the stored progress.
-// Either way the job's own completion is the transaction's last write (deps.settleClaim), so a
-// run pg-boss has given up on, or whose job another attempt now holds, commits nothing.
+// Delivery is at least once: a run pg-boss has given up on may still commit, and a newer attempt
+// of the same job, or another job of the same post, may run beside it. The row lock serializes
+// them and each reads what the one before it committed, so the answer is stored once (a later run
+// finds it and skips), the progress only moves forward (a later run resumes from it), and the
+// evaluation is queued once, with the answer. Nothing here depends on which attempt pg-boss
+// counts as the live one.
 // A post whose week has closed can no longer be scored, so nothing is read for it. Only Organic's
 // daily posts are ever queued here, so other work never needs migration 0024.
 export async function runCopyCheck(
@@ -188,13 +189,6 @@ export async function runCopyCheck(
   job: CopyCheckJob,
   deps: CopyCheckDeps,
 ): Promise<CopyCheckResult> {
-  // Last in each writing transaction: the writes commit only with this run's claim on its job.
-  const settle = async (tx: Db) => {
-    deps.signal?.throwIfAborted();
-    if (!(await deps.settleClaim(tx))) {
-      throw new Error("copy-check: this run no longer holds its job, so it writes nothing");
-    }
-  };
   return db.transaction(async (tx) => {
     // No statement and no lock wait runs long, whatever the history or the load.
     await tx.execute(sql`set local statement_timeout = '30s'`);
@@ -268,7 +262,6 @@ export async function runCopyCheck(
         .set({ earlierCopyScannedTo: scan.scannedTo })
         .where(eq(dailyPosts.id, row.id));
       await deps.sendCopyCheckIn(tx, job, copyCheckPriority(scoreAfter, now));
-      await settle(tx);
       return "continued";
     }
     await tx
@@ -305,7 +298,6 @@ export async function runCopyCheck(
       );
       if (!queued) throw new Error("copy-check: the queue took no evaluation job");
     }
-    await settle(tx);
     return "stored";
   });
 }

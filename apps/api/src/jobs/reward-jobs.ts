@@ -30,7 +30,6 @@ import { jevDepsFromEnv } from "../scoring/jev-config.js";
 import { JEV_REGISTRY } from "../scoring/jev-registry.js";
 import { callRewardModel, REWARD_CALL_TIMEOUT_MS } from "../scoring/run.js";
 import { captureLimitations, fetchPost } from "../x/oembed.js";
-import type { JobClaim } from "./claim.js";
 import { lockScoreMessages } from "./payout-hint.js";
 import { boss, QUEUES } from "./queue.js";
 import { type RewardOutcome, rewardMessage } from "./reward-message.js";
@@ -43,7 +42,6 @@ import {
   sendEvaluationAt,
   sendEvaluationIn,
   sendRetrieval,
-  settleCopyCheckIn,
 } from "./reward-send.js";
 import { loadScoreTarget, scoreTarget, scoreText } from "./score-route.js";
 import { enqueueDueSettles } from "./settle-jobs.js";
@@ -97,18 +95,12 @@ function outcomeOf(result: RunResult): RewardOutcome | null {
   return null;
 }
 
-// A part of a daily post's cross-week copy check, on its own queue apart from scoring. Its writes
-// commit only with this attempt's claim on the job (claim.ts).
-export async function checkDailyPostCopy(
-  job: CopyCheckJob,
-  claim: JobClaim,
-  signal?: AbortSignal,
-): Promise<void> {
+// A part of a daily post's cross-week copy check, on its own queue apart from scoring.
+export async function checkDailyPostCopy(job: CopyCheckJob, signal?: AbortSignal): Promise<void> {
   const result = await runCopyCheck(db, job, {
     signal,
     sendEvaluationIn,
     sendCopyCheckIn,
-    settleClaim: (tx) => settleCopyCheckIn(tx, claim),
   });
   console.log(JSON.stringify({ job: "daily-post-copy", ...job, result }));
 }

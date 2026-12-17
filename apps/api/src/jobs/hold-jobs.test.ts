@@ -12,8 +12,6 @@ const m = vi.hoisted(() => ({
   signals: [] as unknown[],
   failCopySend: null as string | null,
   evaluation: { status: "not_ready", reason: "epoch_closed" } as Record<string, unknown>,
-  claims: [] as unknown[],
-  held: [] as boolean[],
 }));
 vi.mock("../db.js", () => ({ db: { tag: "db" } }));
 vi.mock("../env.js", () => ({
@@ -46,15 +44,6 @@ vi.mock("./queue.js", () => ({
       m.options.push({ upsert: options });
       return { jobs: ["job"], updated: 0, inserted: 1 };
     },
-    // A copy-check run's claim, settled in its transaction (claim.ts).
-    complete: async (queue: string, id: string, data: unknown, options?: unknown) => {
-      m.claims.push({ complete: { queue, id, data, options } });
-      return { jobs: [id], requested: 1, affected: 1 };
-    },
-    getJobById: async (queue: string, id: string, options?: unknown) => {
-      m.claims.push({ getJobById: { queue, id, options } });
-      return { id, state: "completed", retryCount: 2 };
-    },
   },
 }));
 vi.mock("../rewards/close.js", () => ({
@@ -75,7 +64,6 @@ vi.mock("../rewards/copy.js", () => ({
       signal?: AbortSignal;
       sendEvaluationIn: (tx: unknown, job: unknown, startAfter: Date) => Promise<unknown>;
       sendCopyCheckIn: (tx: unknown, job: unknown, priority: number) => Promise<unknown>;
-      settleClaim: (tx: unknown) => Promise<boolean>;
     },
   ) => {
     m.signals.push(deps.signal);
@@ -85,7 +73,6 @@ vi.mock("../rewards/copy.js", () => ({
       new Date(5_000),
     );
     await deps.sendCopyCheckIn({ tag: "tx" }, job, 1);
-    m.held.push(await deps.settleClaim({ tag: "tx" }));
     return "stored";
   },
 }));
@@ -120,8 +107,6 @@ beforeEach(() => {
   m.signals = [];
   m.failCopySend = null;
   m.evaluation = { status: "not_ready", reason: "epoch_closed" };
-  m.claims = [];
-  m.held = [];
 });
 
 describe("hold-check jobs", () => {
@@ -224,13 +209,9 @@ describe("hold-check jobs", () => {
     ]);
   });
 
-  it("a copy-check job queues and settles its claim in its own transaction, and stops on the job's signal", async () => {
+  it("a copy-check job queues in its own transaction and stops on the job's signal", async () => {
     const signal = new AbortController().signal;
-    await checkDailyPostCopy(
-      { communityId: "c1", contributionId: "k1" },
-      { id: "j1", retryCount: 2 },
-      signal,
-    );
+    await checkDailyPostCopy({ communityId: "c1", contributionId: "k1" }, signal);
     expect(m.signals).toEqual([signal]);
     expect(m.sent).toEqual([
       {
@@ -244,13 +225,6 @@ describe("hold-check jobs", () => {
       { startAfter: new Date(5_000), db: { in: { tag: "tx" } } },
       { upsert: { singletonKey: "k1", db: { in: { tag: "tx" } }, priority: 1, match: "all" } },
     ]);
-    // The attempt it was handed (id and retryCount), completed in the same transaction.
-    const db = { in: { tag: "tx" } };
-    expect(m.claims).toEqual([
-      { complete: { queue: "daily-post-copy", id: "j1", data: null, options: { db } } },
-      { getJobById: { queue: "daily-post-copy", id: "j1", options: { db } } },
-    ]);
-    expect(m.held).toEqual([true]);
   });
 
   // A daily post's nomination made before its reach window ends: its job comes back at that

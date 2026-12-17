@@ -38,17 +38,10 @@ await boss.work<ScoreJob, unknown, typeof workOptions>(QUEUES.score, workOptions
 await boss.work<RewardEvaluationJob>(QUEUES.rewardEvaluation, { batchSize: 1 }, async ([job]) => {
   if (job) await evaluateReward(job.data);
 });
-// One consumer: copy-check parts run one at a time, apart from the evaluations above. A part
-// commits only with its attempt's claim (retryCount needs the job's metadata).
-await boss.work<CopyCheckJob, unknown, typeof workOptions>(
-  QUEUES.dailyPostCopy,
-  workOptions,
-  async ([job]) => {
-    if (job) {
-      await checkDailyPostCopy(job.data, { id: job.id, retryCount: job.retryCount }, job.signal);
-    }
-  },
-);
+// One consumer: copy-check parts run one at a time, apart from the evaluations above.
+await boss.work<CopyCheckJob>(QUEUES.dailyPostCopy, { batchSize: 1 }, async ([job]) => {
+  if (job) await checkDailyPostCopy(job.data, job.signal);
+});
 await boss.work<RewardRetrievalJob>(QUEUES.rewardRetrieval, { batchSize: 1 }, async ([job]) => {
   if (job) await retrieveEvidence(job.data);
 });

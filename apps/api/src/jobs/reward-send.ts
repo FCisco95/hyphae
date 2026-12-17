@@ -2,7 +2,6 @@ import type { Db } from "@hyphae/db";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import type { CopyCheckJob } from "../rewards/copy.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
-import { type JobClaim, settleClaimIn } from "./claim.js";
 import { boss, QUEUES } from "./queue.js";
 
 // The reward job senders, apart from the runner (reward-jobs.ts) so the bot's /submit and /effort
@@ -60,10 +59,6 @@ async function queueCopyCheck(
 export const sendCopyCheckIn = (tx: Db, job: CopyCheckJob, priority: number) =>
   queueCopyCheck(job, priority, submissionQueueDb(tx));
 export const sendCopyCheck = (job: CopyCheckJob, priority: number) => queueCopyCheck(job, priority);
-
-// A copy-check run's claim on its job, settled in the run's transaction (claim.ts).
-export const settleCopyCheckIn = (tx: Db, claim: JobClaim) =>
-  settleClaimIn(boss, QUEUES.dailyPostCopy, tx, claim);
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {
