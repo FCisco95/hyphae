@@ -1,5 +1,13 @@
 import { MemberAccountSchema, PublicRaidSchema, PublicRaidsSchema, ReadApiV1 } from "@hyphae/core";
 import { z } from "zod";
+import {
+  DAILY_POST_ERRORS,
+  DailyPostAcceptedSchema,
+  DailyPostReachAnswerSchema,
+  DailyPostRequestSchema,
+  DailyPostStatusSchema,
+  ReachSnapshotSchema,
+} from "../integrations/daily-posts-contract.js";
 import { RaidRequestSchema } from "../integrations/raids.js";
 import { OrganicRulesTestSchema } from "../integrations/rules-test.js";
 import { AllTimeLeaderboardSchema, EpochSchema } from "./schemas.js";
@@ -48,6 +56,12 @@ const schemas = {
   MemberError: z.strictObject({
     error: z.enum(["invalid_request", "unauthorized", "not_found", "unavailable"]),
   }),
+  OrganicDailyPostRequest: DailyPostRequestSchema,
+  OrganicDailyPostAccepted: DailyPostAcceptedSchema,
+  OrganicReachSnapshot: ReachSnapshotSchema,
+  OrganicDailyPostReach: DailyPostReachAnswerSchema,
+  OrganicDailyPostStatus: DailyPostStatusSchema,
+  DailyPostError: z.strictObject({ error: z.enum(DAILY_POST_ERRORS) }),
 };
 
 const ref = (name: keyof typeof schemas) => ({ $ref: `#/components/schemas/${name}` });
@@ -326,6 +340,126 @@ export function openApiDocument() {
             "503": {
               description: "No key configured (`not_configured`), or the database: `unavailable`.",
               content: json("IntegrationError"),
+            },
+          },
+        },
+      },
+      "/v1/integrations/communities/{mint}/daily-posts": {
+        post: {
+          summary: "Send a member's daily post from Organic (server to server)",
+          description: [
+            "While the daily-post switch is off every daily-post route answers 404 `not_enabled`, signed or not.",
+            "Organic has already checked the post: the member's own proven X account (`x_author_id`), not a repost or reply, the coin's cashtag, posted today in the member's day (`local_date`), one a day, and the account ages. Hyphae trusts those checks only because the request is signed, and repeats the ones it can: the text names the coin's ticker as a cashtag (`no_ticker`), `posted_at` is within 5 minutes of the time inside the X post id (`posted_at_mismatch`) and at most 24 hours before Hyphae receives it (`post_too_old`), and `local_date` is within a day of `posted_at`'s UTC date (`local_date_mismatch`).",
+            "The community's current week must pin rules that take daily posts (`daily_posts_not_enabled` otherwise). The member is known by `organic_user_id`; no Telegram account is needed. One post per member and `local_date` (`daily_limit`), one member per X account (`x_account_taken`), and an X post is admitted once whatever the route (`duplicate_post`).",
+            "The post is admitted into the reward week by Hyphae's clock, with no timing decay, and scored after `scores_after`: 24 hours after admission, or 2 hours before the week closes if that is sooner. The latest reach snapshot (by `measured_at`) received before the score sets the reach bonus; none means no bonus, never a penalty. The scorer never sees reach.",
+            "Signed like the raid route: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>` over `POST\\n<path>\\n<ts>\\n<SHA-256 of the raw body>`, the path without a query string; `ts` within 60 seconds of Hyphae's clock. Idempotent per community and `idempotency_key`: the same body (canonical JSON) returns the first answer, another body 409 `idempotency_conflict`.",
+          ].join("\n\n"),
+          security: [{ organicHmac: [] }],
+          parameters: [mint],
+          requestBody: { required: true, content: json("OrganicDailyPostRequest") },
+          responses: {
+            "201": { description: "Admitted.", content: json("OrganicDailyPostAccepted") },
+            "400": {
+              description:
+                "A malformed request (`bad_request`), or `no_ticker`, `post_too_old`, `posted_at_mismatch`, `local_date_mismatch`.",
+              content: json("DailyPostError"),
+            },
+            "401": {
+              description: "A missing or wrong signature, or a stale ts.",
+              content: json("DailyPostError"),
+            },
+            "403": {
+              description:
+                "`community_not_registered`, `intake_paused`, `not_open` (no reward week) or `daily_posts_not_enabled`.",
+              content: json("DailyPostError"),
+            },
+            "404": {
+              description: "The switch is off: `not_enabled`.",
+              content: json("DailyPostError"),
+            },
+            "409": {
+              description:
+                "`idempotency_conflict`, `daily_limit`, `duplicate_post` or `x_account_taken`.",
+              content: json("DailyPostError"),
+            },
+            "413": { description: "A body over 16 KiB.", content: json("DailyPostError") },
+            "429": {
+              description: "Too many requests under one key.",
+              content: json("DailyPostError"),
+            },
+            "503": {
+              description: "`not_configured` or `unavailable`.",
+              content: json("DailyPostError"),
+            },
+          },
+        },
+      },
+      "/v1/integrations/communities/{mint}/daily-posts/{contribution_id}": {
+        get: {
+          summary: "A daily post's score state (server to server, for Organic)",
+          description: [
+            "`pending` until scored, `scored` with the effective decision (a later copy-rule or operator revision replaces an earlier one), `unscored` when the week closed first. `score.reach` is the snapshot the bonus used and `reach_bps` the bonus (10000 is none). Points are exact decimal strings.",
+            "Signed over the empty body. 404 `not_found` for an id that is not a daily post of this community.",
+          ].join("\n\n"),
+          security: [{ organicHmac: [] }],
+          parameters: [
+            mint,
+            path("contribution_id", "The id the daily post was admitted under.", {
+              type: "string",
+              format: "uuid",
+            }),
+          ],
+          responses: {
+            "200": { description: "OK", content: json("OrganicDailyPostStatus") },
+            "400": { description: "`bad_request`.", content: json("DailyPostError") },
+            "401": {
+              description: "A missing or wrong signature.",
+              content: json("DailyPostError"),
+            },
+            "404": {
+              description: "`not_enabled` or `not_found`.",
+              content: json("DailyPostError"),
+            },
+            "429": { description: "Too many requests.", content: json("DailyPostError") },
+            "503": {
+              description: "`not_configured` or `unavailable`.",
+              content: json("DailyPostError"),
+            },
+          },
+        },
+      },
+      "/v1/integrations/communities/{mint}/daily-posts/{contribution_id}/reach": {
+        post: {
+          summary: "Add a reach snapshot to a daily post (server to server, for Organic)",
+          description: [
+            "Stores one snapshot of the post's public metrics. Send as many as useful within the first 24 hours; the one with the latest `measured_at` received before the score counts, and later ones are kept and shown but never change points. `before_score` says whether this one arrived in time.",
+            "Idempotent per post and `measured_at`: the same numbers again answer 200, different numbers 409 `reach_conflict`. `measured_at` may not precede `posted_at` or run ahead of Hyphae's clock by more than 60 seconds (`bad_request`).",
+          ].join("\n\n"),
+          security: [{ organicHmac: [] }],
+          parameters: [
+            mint,
+            path("contribution_id", "The id the daily post was admitted under.", {
+              type: "string",
+              format: "uuid",
+            }),
+          ],
+          requestBody: { required: true, content: json("OrganicReachSnapshot") },
+          responses: {
+            "200": { description: "Stored.", content: json("OrganicDailyPostReach") },
+            "400": { description: "`bad_request`.", content: json("DailyPostError") },
+            "401": {
+              description: "A missing or wrong signature.",
+              content: json("DailyPostError"),
+            },
+            "404": {
+              description: "`not_enabled` or `not_found`.",
+              content: json("DailyPostError"),
+            },
+            "409": { description: "`reach_conflict`.", content: json("DailyPostError") },
+            "429": { description: "Too many requests.", content: json("DailyPostError") },
+            "503": {
+              description: "`not_configured` or `unavailable`.",
+              content: json("DailyPostError"),
             },
           },
         },
