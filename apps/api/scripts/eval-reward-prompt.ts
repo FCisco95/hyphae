@@ -10,13 +10,14 @@ import {
 import { claudeTransport } from "../src/scoring/claude-client.js";
 import { CLAUDE_REGISTRY } from "../src/scoring/claude-registry.js";
 import { scoringModel } from "../src/scoring/provider.js";
-import { Cases, exitCode, judge, parseRuns } from "../src/scoring/reward-cases.js";
+import { Cases, caseCredit, exitCode, judge, parseRuns } from "../src/scoring/reward-cases.js";
 import { callRewardModel } from "../src/scoring/run.js";
 import type { JevTransport } from "../src/scoring/scorers.js";
 
 // Runs the pinned reward prompt versions, and the Claude question scorers (reward-eval/3), over
 // fixed replies and prints what each would credit. It reads the epoch's rubric file and writes
-// nothing but --out: no database, no Telegram.
+// nothing but --out: no database, no Telegram. A case without a task is a daily post (reward-eval/4);
+// a case with copyOf is credited 0 by the code's copy rule, and the model's own grade is still shown.
 const { values } = parseArgs({
   options: {
     cases: { type: "string" },
@@ -73,8 +74,8 @@ let errors = 0;
 let costMicroUsd = 0;
 const rows: Record<string, unknown>[] = [];
 for (const c of cases) {
-  const task = tasks[c.task];
-  if (!task) throw new Error(`case ${c.id}: unknown task ${c.task}`);
+  const task = c.task === undefined ? undefined : tasks[c.task];
+  if (c.task !== undefined && !task) throw new Error(`case ${c.id}: unknown task ${c.task}`);
   for (const version of (values.versions ?? "").split(",")) {
     for (let run = 0; run < runs; run++) {
       const row = { case: c.id, version, run, kind: c.kind, expect: c.expect };
@@ -87,7 +88,8 @@ for (const c of cases) {
         });
         costMicroUsd += s.costMicroUsd;
         const out = s.output;
-        const credited = creditedScore(out);
+        const modelCredited = creditedScore(out);
+        const credited = caseCredit(c, modelCredited);
         const ok = judge(c.expect, credited);
         if (!ok) misses++;
         const yes = Object.entries(s.answers ?? {})
@@ -97,6 +99,7 @@ for (const c of cases) {
           ...row,
           raw: out.score,
           credited,
+          ...(c.copyOf && { modelCredited, copyOf: c.copyOf }),
           flags: out.flags,
           ok,
           latencyMs: s.latencyMs,

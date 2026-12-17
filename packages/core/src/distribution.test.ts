@@ -257,6 +257,27 @@ describe("the settle loop through the vault", () => {
 });
 
 describe("buildDistribution (§8)", () => {
+  it("caps each week with that week's pinned member cap and keeps the excess in the pot", () => {
+    const week = (index: bigint, memberCapBps?: bigint): PendingEpoch => ({
+      index,
+      accrualLamports: SOL,
+      volumeLamports: null,
+      members: [
+        member(`a${index}`, 90n, Number(index) * 10 + 1),
+        member(`b${index}`, 10n, Number(index) * 10 + 2),
+      ],
+      ...(memberCapBps === undefined ? {} : { memberCapBps }),
+    });
+    const d = buildDistribution([week(1n), week(2n, 1_000n)]);
+    const [p10, capped] = d.slices;
+    expect(p10?.capBps).toBe(2_500n);
+    expect(capped?.capBps).toBe(1_000n);
+    // Week 2's net slice is 970,000,000: a's 90% is cut to 10%, and b keeps its own 10% exactly.
+    expect(capped?.members.map((m) => m.amountLamports)).toEqual([97_000_000n, 97_000_000n]);
+    expect(capped?.capRemainderLamports).toBe(873_000_000n - 97_000_000n);
+    expect(d.allocatedLamports + d.capRemainderLamports + d.dustLamports).toBe(d.netLamports);
+  });
+
   it("passes the accrual of a week with nobody payable to the next week that pays someone", () => {
     const d = buildDistribution([
       {

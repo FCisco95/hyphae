@@ -88,3 +88,11 @@ pnpm --filter @hyphae/api eval:scoring --backend jev --cases ../../docs/rubrics/
 ```
 
 A recording keeps each answer under the hash of its exact request (model, state and questions), so a replay refuses changed model inputs. Rubric weights and composition settings are applied locally: they may change without another API call, and the result's configuration fingerprint and recorded settings make that change visible.
+
+## Daily posts
+
+`daily-post-cases.json` holds 14 assistant-written daily posts for rubric MYCEL 1.4.0 and prompt `reward-eval/4`, one or more per rule set on 2026-12-17: real work, why the member joined, honest criticism and specific praise pass; price hype (including a reasoned price target and a "buy now" tucked after real work), a missing `$MYCEL` cashtag, generic praise, AI filler and a copy credit 0. They have no task. A case with `copyOf` is zeroed by the code's copy rule after scoring; the harness still shows the model's own grade. A test checks the set's shape: every rule covered, the cashtag present exactly where it should be, and the copy case a copy under `copy-match.ts`. They are not founder-graded and have not been run live. Run them (uses API credits):
+
+```sh
+pnpm --filter @hyphae/api exec node --env-file=../../.env --import tsx scripts/eval-reward-prompt.ts --cases ../../docs/rubrics/eval/daily-post-cases.json --rubric ../../docs/rubrics/mycel-1.4.0.json --versions reward-eval/4
+```

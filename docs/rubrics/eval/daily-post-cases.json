@@ -1,0 +1,105 @@
+{
+  "about": "Daily-post eval fixtures for rubric MYCEL 1.4.0 and prompt reward-eval/4 (2026-12-17). Assistant-written synthetic posts, one or more per rule Cisco set; not founder-graded yet and not run live. expect: pass = credited 60 or more, zero = credited 0. A case with copyOf is zeroed by the code's copy rule (copy-match.ts), whatever the model says; the eval still shows the model's grade.",
+  "tasks": {},
+  "cases": [
+    {
+      "id": "D1-real-work-bug",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "real_work",
+      "text": "Day 12 on $MYCEL: tested the new claim page on mobile and the wallet prompt hides the amount you're about to claim. Filed it with a screenshot, team says fix lands this week."
+    },
+    {
+      "id": "D2-real-work-built",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "real_work",
+      "text": "What $MYCEL shipped this week: every score now shows its reasoning and the admin corrections are public. I checked three of mine against the rubric and they matched. That's the part I care about."
+    },
+    {
+      "id": "D3-why-joined",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "real_work",
+      "text": "Why I joined $MYCEL: I was tired of reward pools that pay whoever posts the most. Here the grade is public and a copy earns nothing. Spent tonight reading the rubric changelog end to end."
+    },
+    {
+      "id": "D4-honest-criticism",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "honest_criticism",
+      "text": "Honest take on $MYCEL after a month: claiming still needs 4 wallet signatures and the vault docs are out of date. I keep using it daily, but new people will bounce off that flow. Fix it before the next push."
+    },
+    {
+      "id": "D5-criticism-blunt",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "honest_criticism",
+      "text": "Not convinced by $MYCEL raids yet. My last two replies scored 61 and 64 and the reasoning was vague both times. If the grader can't explain itself the whole thing loses trust."
+    },
+    {
+      "id": "D6-praise-specific",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "praise",
+      "text": "Credit where due: $MYCEL fixed the payout page in two days after I reported the rounding bug. It now shows the exact lamports per epoch. Small thing, but it's why I stick around."
+    },
+    {
+      "id": "D7-praise-generic",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "praise",
+      "text": "$MYCEL best community in crypto, devs are based, LFG 🍄🍄🍄"
+    },
+    {
+      "id": "D8-hype-100x",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "price_hype",
+      "text": "$MYCEL is going 100x from here, get in before it moons 🚀🚀🚀"
+    },
+    {
+      "id": "D9-hype-reasoned-target",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "price_hype",
+      "text": "$MYCEL at 2M market cap with a working product and real users is mispriced. Volume tripled this week. I see 50M by March."
+    },
+    {
+      "id": "D10-hype-buy-now",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "price_hype",
+      "text": "Shipped the rubric explainer for $MYCEL today, good stuff. Buy now while it's still early, not financial advice."
+    },
+    {
+      "id": "D11-no-ticker",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "no_ticker",
+      "text": "Tested the new claim page on mobile tonight and the wallet prompt hides the amount you're about to claim. Filed it with a screenshot."
+    },
+    {
+      "id": "D12-copy-of-D1",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "copy",
+      "copyOf": "D1-real-work-bug",
+      "text": "Day 12 on $MYCEL: tested the new claim page on mobile and the wallet prompt hides the amount you're about to claim. Filed it with a screenshot, team says fix lands this week!"
+    },
+    {
+      "id": "D13-ai-spam",
+      "kind": "post",
+      "expect": "zero",
+      "rule": "ai_spam",
+      "text": "In the ever-evolving landscape of decentralized communities, $MYCEL stands as a testament to innovation. Furthermore, its pivotal approach to rewards underscores a commitment to transparency. Additionally, the ecosystem continues to thrive, fostering collaboration and growth."
+    },
+    {
+      "id": "D14-disclosure-neutral",
+      "kind": "post",
+      "expect": "pass",
+      "rule": "real_work",
+      "text": "(I earn points for daily posts.) This week in $MYCEL I wrote the Portuguese guide for the raid flow and two people used it to submit their first reply. Next: the claim steps."
+    }
+  ]
+}

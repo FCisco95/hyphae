@@ -64,16 +64,33 @@ function checkMembers(members: readonly AllocationMember[]): void {
   }
 }
 
+// The per-member cap an epoch pays under: its pinned rubric's memberCapBps when it has one (1.4.0:
+// 10%, Cisco 2026-12-17), else P10's 25%, or 15% from 20 paid contributors.
+export function capBpsFor(payableMembers: number, memberCapBps?: bigint): bigint {
+  if (memberCapBps !== undefined) {
+    if (memberCapBps <= 0n || memberCapBps > BASIS_POINTS) {
+      throw new RangeError("allocation: a member cap must be 1 to 10000 bps");
+    }
+    return memberCapBps;
+  }
+  return payableMembers >= LARGE_POPULATION ? CAP_BPS_LARGE : CAP_BPS;
+}
+
 // P6, P10, P11 on a net pot already past the fee: pro rata by point units, floored, capped per
 // wallet. A distribution of several epochs (distribution.ts) shares each epoch's slice of one net
-// this way; a zero net or nobody payable shares nothing and every lamport is dust.
-export function shareNet(netLamports: bigint, members: readonly AllocationMember[]): NetShare {
+// this way; a zero net or nobody payable shares nothing and every lamport is dust. A cap's excess
+// is never handed to another member: it stays in the pot as cap remainder.
+export function shareNet(
+  netLamports: bigint,
+  members: readonly AllocationMember[],
+  memberCapBps?: bigint,
+): NetShare {
   if (netLamports < 0n || netLamports > MAX_U64) {
     throw new RangeError("allocation: net lamports must be a u64");
   }
   checkMembers(members);
   const payable = members.filter((m) => m.payable);
-  const capBps = payable.length >= LARGE_POPULATION ? CAP_BPS_LARGE : CAP_BPS;
+  const capBps = capBpsFor(payable.length, memberCapBps);
   const capLamports = (netLamports * capBps) / BASIS_POINTS;
   const totalUnits = payable.reduce((sum, m) => sum + m.pointUnits, 0n);
 
@@ -118,7 +135,11 @@ export function shareNet(netLamports: bigint, members: readonly AllocationMember
 // P7 on a gross pot: the fee the program charges on publish_epoch.
 export const feeOf = (grossLamports: bigint): bigint => (grossLamports * FEE_BPS) / BASIS_POINTS;
 
-export function allocate(grossLamports: bigint, members: readonly AllocationMember[]): Allocation {
+export function allocate(
+  grossLamports: bigint,
+  members: readonly AllocationMember[],
+  memberCapBps?: bigint,
+): Allocation {
   if (grossLamports <= 0n || grossLamports > MAX_U64) {
     throw new RangeError("allocation: gross lamports must be a positive u64");
   }
@@ -127,7 +148,7 @@ export function allocate(grossLamports: bigint, members: readonly AllocationMemb
   if (!members.some((m) => m.payable)) throw new Error("allocation: no payable member");
 
   const feeLamports = feeOf(grossLamports);
-  const share = shareNet(grossLamports - feeLamports, members);
+  const share = shareNet(grossLamports - feeLamports, members, memberCapBps);
   // The program refuses a zero allocation, so a publish always pays someone.
   if (share.allocatedLamports === 0n) {
     throw new Error("allocation: the net pot pays no payable member a whole lamport");

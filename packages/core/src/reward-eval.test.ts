@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  DAILY_POST_PROMPT_VERSION,
+  DAILY_POST_PROMPT_VERSIONS,
   EffortOnlyOutputSchema,
   effortEligible,
   promptTemplateHash,
@@ -76,6 +78,65 @@ describe("prompt versions", () => {
     expect(only2.system.replace("reward-eval/2", "reward-eval/1")).toBe(only1.system);
     const both = renderRewardPrompt("reward-eval/2", "quality_effort", vars());
     expect(both.system).toContain("Effort criteria");
+  });
+});
+
+// Epochs 3 onward pinned reward-eval/2 by this hash (CHANGELOG, aa244562…).
+const REWARD_EVAL_2_HASH = "aa244562bd65365a547a8f7ad7a02cbd85fb99cffd75d552a644c1f9d6608725";
+// reward-eval/4 as written for rubric 1.4.0 (2026-12-17); an edit is a new version.
+const REWARD_EVAL_4_HASH = "add42070bd9ca4316a568b897ce2ca5bb82438609ead52645bab5aeda8d3ed73";
+
+describe("reward-eval/4 (daily posts)", () => {
+  it("leaves reward-eval/2 byte-for-byte and pins /4 by its own hash", () => {
+    expect(promptTemplateHash("reward-eval/2")).toBe(REWARD_EVAL_2_HASH);
+    expect(promptTemplateHash("reward-eval/4")).toBe(REWARD_EVAL_4_HASH);
+    expect(DAILY_POST_PROMPT_VERSION).toBe("reward-eval/4");
+    expect(DAILY_POST_PROMPT_VERSIONS).toEqual(["reward-eval/4"]);
+    // New configurations without daily posts still pin reward-eval/2.
+    expect(REWARD_PROMPT_VERSION).toBe("reward-eval/2");
+  });
+
+  it("keeps every reward-eval/2 rule for replies and adds the daily-post lines after them", () => {
+    const v2 = renderRewardPrompt("reward-eval/2", "quality", vars());
+    const v4 = renderRewardPrompt("reward-eval/4", "quality", vars());
+    const calibration = v2.system.slice(
+      v2.system.indexOf("Calibration"),
+      v2.system.indexOf("Flags (set every one"),
+    );
+    expect(v4.system).toContain(calibration.trimEnd());
+    for (const line of [
+      "Daily posts (how to apply",
+      "is the member's own daily post on X",
+      "does not name the coin's ticker as a cashtag is off_topic",
+      "Any price hype or push to buy in a daily post is guideline_breach, even when reasoned",
+      '"100x", "moon"',
+      "a price or market-cap target",
+      "Honest criticism of the coin or the project, said specifically, scores exactly as praise does",
+      "is low_effort and stays below 50",
+      "A copy of another post or of the member's own earlier one is spam",
+      "A disclosure tag is neither required nor rewarded",
+      "never earn quality; code applies reach after you answer",
+    ]) {
+      expect(v4.system).toContain(line);
+    }
+    expect(v4.system).toContain("Prompt reward-eval/4.");
+    // Everything outside the calibration is reward-eval/2's.
+    const strip = (t: string) =>
+      t.replace(/Calibration[\s\S]*?(?=Flags \(set every one)/, "").replace(/reward-eval\/\d/g, "");
+    expect(strip(v4.system)).toBe(strip(v2.system));
+    expect(v4.user).toBe(v2.user);
+  });
+
+  it("renders a daily post with no task block and its kind as post", () => {
+    const p = renderRewardPrompt("reward-eval/4", "quality", vars());
+    expect(p.user).not.toContain("<task>");
+    expect(p.user).toContain('<content kind="post" url="https://x.com/a/status/9">');
+  });
+
+  it("keeps the effort-only prompt as reward-eval/2 has it", () => {
+    const only2 = renderRewardPrompt("reward-eval/2", "effort", vars());
+    const only4 = renderRewardPrompt("reward-eval/4", "effort", vars());
+    expect(only4.system.replace("reward-eval/4", "reward-eval/2")).toBe(only2.system);
   });
 });
 

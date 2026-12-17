@@ -13,14 +13,25 @@ export const Cases = z.object({
   cases: z.array(
     z.object({
       id: z.string(),
-      task: z.string(),
+      // A daily post answers no task, so it has none.
+      task: z.string().optional(),
       kind: z.enum(["reply", "quote", "post", "text"]),
       text: z.string(),
       // pass: must be credited (60 or more). zero: must be credited 0. any: shown, not judged.
       expect: z.enum(["pass", "zero", "any"]),
+      // The rule the case exercises (shown only).
+      rule: z.string().optional(),
+      // The id of an earlier case this one copies: the code's copy rule zeroes it after scoring.
+      copyOf: z.string().optional(),
     }),
   ),
 });
+
+export type Case = z.infer<typeof Cases>["cases"][number];
+
+// What production credits: a copy of an earlier post is zeroed by code whatever the model says.
+export const caseCredit = (c: Pick<Case, "copyOf">, modelCredited: number): number =>
+  c.copyOf ? 0 : modelCredited;
 
 export const judge = (expect: "pass" | "zero" | "any", credited: number): boolean =>
   expect === "any" || (expect === "pass" ? credited >= 60 : credited === 0);

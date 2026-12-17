@@ -58,6 +58,8 @@ export interface PendingEpoch {
   volumeLamports: bigint | null;
   // The epoch's gate verdicts. A payable member carries the wallet a payout may use.
   members: readonly DistributionMember[];
+  // The epoch's pinned rubric's memberCapBps; absent, P10's cap (allocation.ts capBpsFor).
+  memberCapBps?: bigint;
 }
 
 export interface DistributionMember extends AllocationMember {
@@ -198,7 +200,7 @@ export function buildDistribution(pending: readonly PendingEpoch[]): Distributio
     const last = k === paying.length - 1;
     const sliceNet = last ? netLeft : (netLamports * gross) / grossLamports;
     netLeft -= sliceNet;
-    const share = shareNet(sliceNet, epoch.members);
+    const share = shareNet(sliceNet, epoch.members, epoch.memberCapBps);
     return {
       epochIndex: epoch.index,
       accrualLamports: epoch.accrualLamports,

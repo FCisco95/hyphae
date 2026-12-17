@@ -13,6 +13,10 @@ import {
 // a deploy that edits a template cannot change how an open epoch is judged: an edit needs a new
 // version and a new activation.
 export const REWARD_PROMPT_VERSION = "reward-eval/2";
+// The prompt versions that know how to judge a daily post. A configuration whose rubric takes
+// daily posts must pin one of these (rewards/config.ts).
+export const DAILY_POST_PROMPT_VERSION = "reward-eval/4";
+export const DAILY_POST_PROMPT_VERSIONS: readonly string[] = [DAILY_POST_PROMPT_VERSION];
 
 // O1's public effort criteria, pinned into the reward configuration.
 export const EFFORT_CRITERIA_V1 = [
@@ -127,6 +131,27 @@ const QUALITY_RULES_V2 = [
   "Keep each rubricHits note under 150 characters.",
 ].join("\n");
 
+// reward-eval/4 (2026-12-17): reward-eval/2 word for word for replies and quotes, plus how to judge
+// a daily post (Cisco, 2026-12-17): a member's own original X post about the coin, forwarded by
+// Organic, with no target post. It pairs with a rubric that has a dailyPost block (MYCEL 1.4.0),
+// whose guidelines hold the rules; these lines tell the model how to apply them. Reach is applied
+// by code after the answer and is never shown to the model.
+const CALIBRATION_V4 = [
+  CALIBRATION_V2,
+  "",
+  "Daily posts (how to apply the guidelines' daily-post rules; they add no rule):",
+  "- <content kind=\"post\"> with no <task> is the member's own daily post on X about the community's coin, not a reply. There is no target post: judge context_fit by whether it is about this coin's community and real work (what is being built, what the member did or tested this week, why they joined, what worries them), never by a post it does not answer.",
+  "- Ask first: did a real person write, in their own words, about real work or a real reason around this coin? A specific post like that earns at least 62, and 72-90 when it adds a concrete detail (a feature, a number, a bug, a decision, a date, a comparison).",
+  "- A daily post that does not name the coin's ticker as a cashtag is off_topic.",
+  '- Any price hype or push to buy in a daily post is guideline_breach, even when reasoned: "100x", "moon", "pump", "buy now", "get in", "don\'t miss", "still early" as a buy signal, a price or market-cap target, promised or expected gains.',
+  "- Honest criticism of the coin or the project, said specifically, scores exactly as praise does. Never mark a daily post down for being negative or up for being positive.",
+  '- The ticker with generic hype ("$TICKER to the moon", "best community ever", "LFG") is low_effort and stays below 50. A copy of another post or of the member\'s own earlier one is spam. Text that reads like an unedited AI draft is ai_slop.',
+  "- A disclosure tag is neither required nor rewarded: its presence or absence changes nothing.",
+  "- Views, likes, reposts and followers are not shown to you and never earn quality; code applies reach after you answer.",
+].join("\n");
+
+const QUALITY_RULES_V4 = QUALITY_RULES_V2.replace(CALIBRATION_V2, CALIBRATION_V4);
+
 const EFFORT_RULES = [
   "Effort criteria (judge each separately from quality; excellent ordinary work can fail effort):",
   "{{effortCriteria}}",
@@ -145,6 +170,22 @@ const CONTENT =
   '{{task}}<content kind="{{kind}}"{{urlAttr}}>\n{{content}}\n</content>\nCapture limitations: {{limitations}}';
 
 const PROMPTS: Record<string, Record<RewardPurpose, Template>> = {
+  "reward-eval/4": {
+    quality: { system: [HEADER, QUALITY_RULES_V4, FOOTER].join("\n\n"), user: CONTENT },
+    quality_effort: {
+      system: [HEADER, QUALITY_RULES_V4, EFFORT_RULES, FOOTER].join("\n\n"),
+      user: CONTENT,
+    },
+    effort: {
+      system: [
+        HEADER,
+        "Quality was already judged and is final here; judge effort only.",
+        EFFORT_RULES,
+        FOOTER,
+      ].join("\n\n"),
+      user: `${CONTENT}\nPrior quality result: {{priorQuality}}`,
+    },
+  },
   "reward-eval/2": {
     quality: { system: [HEADER, QUALITY_RULES_V2, FOOTER].join("\n\n"), user: CONTENT },
     quality_effort: {

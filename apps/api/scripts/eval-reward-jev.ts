@@ -4,7 +4,7 @@ import { creditedScore, RubricSchema } from "@hyphae/core";
 import { TypeSafeClient } from "@typesafe-ai/sdk";
 import { liveJev, runJev } from "../src/scoring/jev.js";
 import { QUESTION_SETS } from "../src/scoring/jev-questions.js";
-import { Cases, exitCode, judge, parseRuns } from "../src/scoring/reward-cases.js";
+import { Cases, caseCredit, exitCode, judge, parseRuns } from "../src/scoring/reward-cases.js";
 
 // The reward cases through Jev: the question set's answers, composed in code, then the same
 // credit rules the production scorer uses. One live Jev call per case and run; writes only --out.
@@ -36,8 +36,8 @@ let errors = 0;
 let costMicroUsd = 0;
 const rows: Record<string, unknown>[] = [];
 for (const c of cases) {
-  const task = tasks[c.task];
-  if (!task) throw new Error(`case ${c.id}: unknown task ${c.task}`);
+  const task = c.task === undefined ? undefined : tasks[c.task];
+  if (c.task !== undefined && !task) throw new Error(`case ${c.id}: unknown task ${c.task}`);
   for (let run = 0; run < runs; run++) {
     try {
       const r = await runJev(
@@ -46,7 +46,7 @@ for (const c of cases) {
         backend,
       );
       costMicroUsd += r.costMicroUsd;
-      const credited = creditedScore(r.output);
+      const credited = caseCredit(c, creditedScore(r.output));
       const ok = judge(c.expect, credited);
       if (!ok) misses++;
       const answers = Object.fromEntries(

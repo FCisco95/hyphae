@@ -11,6 +11,7 @@ export * from "./member-rules-test.js";
 export * from "./merkle.js";
 export * from "./program.js";
 export * from "./public-raids.js";
+export * from "./reach.js";
 export * from "./read-api.js";
 export * from "./reward-eval.js";
 export * from "./reward-points.js";

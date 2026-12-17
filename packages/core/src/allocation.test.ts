@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type AllocationMember, allocate } from "./allocation.js";
+import { type AllocationMember, allocate, capBpsFor, shareNet } from "./allocation.js";
 
 const POINT = 100_000_000n;
 const m = (memberId: string, points: bigint, payable = true): AllocationMember => ({
@@ -61,6 +61,35 @@ describe("allocate (P6, P7, P10, P11)", () => {
     expect(twenty.capBps).toBe(1_500n);
     expect(twenty.capLamports).toBe(1_455_000n);
     expect(of(twenty, "m00")?.amountLamports).toBe(1_455_000n);
+  });
+
+  it("caps every member at a pinned 10% whatever the population, and keeps the excess", () => {
+    const members = (n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        m(`m${String(i).padStart(2, "0")}`, i === 0 ? 1000n : 1n),
+      );
+    for (const n of [1, 3, 19, 20, 40]) {
+      const a = allocate(10_000_000n, members(n), 1_000n);
+      expect(a.capBps).toBe(1_000n);
+      expect(a.capLamports).toBe(970_000n);
+      expect(of(a, "m00")?.amountLamports).toBe(970_000n);
+      for (const x of a.members) expect(x.amountLamports).toBeLessThanOrEqual(970_000n);
+      // The excess is never handed to anyone else: it stays as cap remainder.
+      expect(a.allocatedLamports + a.capRemainderLamports + a.dustLamports).toBe(a.netLamports);
+      const others = a.members.filter((x) => x.memberId !== "m00");
+      for (const x of others) expect(x.amountLamports).toBe(x.uncappedLamports);
+    }
+  });
+
+  it("keeps P10's cap when the rubric pins none, and refuses a cap outside 1..10000 bps", () => {
+    expect(capBpsFor(19)).toBe(2_500n);
+    expect(capBpsFor(20)).toBe(1_500n);
+    expect(capBpsFor(3, 1_000n)).toBe(1_000n);
+    expect(capBpsFor(30, 1_000n)).toBe(1_000n);
+    expect(() => capBpsFor(3, 0n)).toThrow(RangeError);
+    expect(() => capBpsFor(3, 10_001n)).toThrow(RangeError);
+    expect(shareNet(1_000n, [m("a", 1n)]).capBps).toBe(2_500n);
+    expect(shareNet(1_000n, [m("a", 1n)], 1_000n).capLamports).toBe(100n);
   });
 
   it("floors the fee in the contributors' favour", () => {
