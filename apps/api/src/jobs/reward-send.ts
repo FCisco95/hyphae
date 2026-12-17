@@ -28,11 +28,8 @@ export const sendEvaluation = (job: RewardEvaluationJob, startAfter?: number) =>
 // The same job inserted in the caller's transaction (member-journey/queue-db.ts, as the raid
 // receipts do): it commits with the rows that need it, or not at all. A daily post's admission
 // queues its evaluation this way.
-export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: number) =>
-  boss.send(QUEUES.rewardEvaluation, job, {
-    ...(startAfter ? { startAfter } : {}),
-    db: submissionQueueDb(tx),
-  });
+export const sendEvaluationIn = (tx: Db, job: RewardEvaluationJob, startAfter: Date) =>
+  boss.send(QUEUES.rewardEvaluation, job, { startAfter, db: submissionQueueDb(tx) });
 
 export const sendRetrieval = (job: RewardRetrievalJob) =>
   boss.send(QUEUES.rewardRetrieval, job, {

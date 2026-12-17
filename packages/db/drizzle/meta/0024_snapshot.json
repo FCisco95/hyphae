@@ -1,5 +1,5 @@
 {
-  "id": "4a9c4b1d-76e8-4743-a34b-f44cdaf42386",
+  "id": "f6dd200d-f917-4fe6-ab9b-b104705cb033",
   "prevId": "d1a83e53-a540-496a-a5f4-f2eecc1d4093",
   "version": "7",
   "dialect": "postgresql",
@@ -433,6 +433,24 @@
           "primaryKey": false,
           "notNull": true
         },
+        "copy_length": {
+          "name": "copy_length",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "earlier_copy_of": {
+          "name": "earlier_copy_of",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "earlier_copy_checked_at": {
+          "name": "earlier_copy_checked_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -459,6 +477,27 @@
             }
           ],
           "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "daily_posts_copy_length": {
+          "name": "daily_posts_copy_length",
+          "columns": [
+            {
+              "expression": "community_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "copy_length",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -578,6 +617,15 @@
           "columnsTo": ["id"],
           "onDelete": "no action",
           "onUpdate": "no action"
+        },
+        "daily_posts_earlier_copy_of_contributions_id_fk": {
+          "name": "daily_posts_earlier_copy_of_contributions_id_fk",
+          "tableFrom": "daily_posts",
+          "tableTo": "contributions",
+          "columnsFrom": ["earlier_copy_of"],
+          "columnsTo": ["id"],
+          "onDelete": "no action",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -591,6 +639,14 @@
         "daily_posts_x_ids": {
           "name": "daily_posts_x_ids",
           "value": "\"daily_posts\".\"x_post_id\" ~ '^[1-9][0-9]{0,24}$' and \"daily_posts\".\"x_author_id\" ~ '^[1-9][0-9]{0,24}$'"
+        },
+        "daily_posts_copy_length": {
+          "name": "daily_posts_copy_length",
+          "value": "\"daily_posts\".\"copy_length\" >= 0"
+        },
+        "daily_posts_earlier_copy": {
+          "name": "daily_posts_earlier_copy",
+          "value": "\"daily_posts\".\"earlier_copy_of\" is null or \"daily_posts\".\"earlier_copy_checked_at\" is not null"
         }
       },
       "isRLSEnabled": false

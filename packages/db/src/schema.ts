@@ -1406,10 +1406,22 @@ export const dailyPosts = pgTable(
     postedAt: timestamp("posted_at", { withTimezone: true }).notNull(),
     // The first answer, returned again for the same request.
     response: jsonb("response").notNull(),
+    // The text's length as the copy rule compares it (core copy-match.ts copyKey), so a later
+    // week's post is compared only with earlier posts long enough to be its copy.
+    copyLength: integer("copy_length").notNull(),
+    // The earlier week's earning daily post this one repeats, decided once under the community
+    // lock (rewards/copy.ts): those weeks are closed, so the answer never changes. Null with no
+    // checked_at: not checked yet.
+    earlierCopyOf: uuid("earlier_copy_of").references(() => contributions.id),
+    earlierCopyCheckedAt: timestamp("earlier_copy_checked_at", {
+      withTimezone: true,
+      precision: 3,
+    }),
     createdAt: createdAt(),
   },
   (t) => [
     uniqueIndex("daily_posts_key").on(t.communityId, t.idempotencyKey),
+    index("daily_posts_copy_length").on(t.communityId, t.copyLength),
     uniqueIndex("daily_posts_contribution").on(t.contributionId),
     uniqueIndex("daily_posts_member_day").on(t.memberId, t.localDate),
     uniqueIndex("daily_posts_x_post").on(t.communityId, t.xPostId),
@@ -1418,6 +1430,11 @@ export const dailyPosts = pgTable(
     check(
       "daily_posts_x_ids",
       sql`${t.xPostId} ~ '^[1-9][0-9]{0,24}$' and ${t.xAuthorId} ~ '^[1-9][0-9]{0,24}$'`,
+    ),
+    check("daily_posts_copy_length", sql`${t.copyLength} >= 0`),
+    check(
+      "daily_posts_earlier_copy",
+      sql`${t.earlierCopyOf} is null or ${t.earlierCopyCheckedAt} is not null`,
     ),
   ],
 );

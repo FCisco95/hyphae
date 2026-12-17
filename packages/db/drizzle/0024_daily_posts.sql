@@ -27,9 +27,14 @@ CREATE TABLE "daily_posts" (
 	"x_handle" text NOT NULL,
 	"posted_at" timestamp with time zone NOT NULL,
 	"response" jsonb NOT NULL,
+	"copy_length" integer NOT NULL,
+	"earlier_copy_of" uuid,
+	"earlier_copy_checked_at" timestamp (3) with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "daily_posts_hash" CHECK ("daily_posts"."request_hash" ~ '^[0-9a-f]{64}$'),
-	CONSTRAINT "daily_posts_x_ids" CHECK ("daily_posts"."x_post_id" ~ '^[1-9][0-9]{0,24}$' and "daily_posts"."x_author_id" ~ '^[1-9][0-9]{0,24}$')
+	CONSTRAINT "daily_posts_x_ids" CHECK ("daily_posts"."x_post_id" ~ '^[1-9][0-9]{0,24}$' and "daily_posts"."x_author_id" ~ '^[1-9][0-9]{0,24}$'),
+	CONSTRAINT "daily_posts_copy_length" CHECK ("daily_posts"."copy_length" >= 0),
+	CONSTRAINT "daily_posts_earlier_copy" CHECK ("daily_posts"."earlier_copy_of" is null or "daily_posts"."earlier_copy_checked_at" is not null)
 );
 --> statement-breakpoint
 CREATE TABLE "organic_members" (
@@ -47,10 +52,12 @@ ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_community_id_communities_i
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_member_id_members_id_fk" FOREIGN KEY ("member_id") REFERENCES "public"."members"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_contribution_id_contributions_id_fk" FOREIGN KEY ("contribution_id") REFERENCES "public"."contributions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_task_id_tasks_id_fk" FOREIGN KEY ("task_id") REFERENCES "public"."tasks"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "daily_posts" ADD CONSTRAINT "daily_posts_earlier_copy_of_contributions_id_fk" FOREIGN KEY ("earlier_copy_of") REFERENCES "public"."contributions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_community_id_communities_id_fk" FOREIGN KEY ("community_id") REFERENCES "public"."communities"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_member_id_members_id_fk" FOREIGN KEY ("member_id") REFERENCES "public"."members"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_post_reach_measured" ON "daily_post_reach" USING btree ("daily_post_id","measured_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_key" ON "daily_posts" USING btree ("community_id","idempotency_key");--> statement-breakpoint
+CREATE INDEX "daily_posts_copy_length" ON "daily_posts" USING btree ("community_id","copy_length");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_contribution" ON "daily_posts" USING btree ("contribution_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_member_day" ON "daily_posts" USING btree ("member_id","local_date");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_x_post" ON "daily_posts" USING btree ("community_id","x_post_id");--> statement-breakpoint

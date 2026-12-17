@@ -640,6 +640,24 @@ describe("scoring a daily post", () => {
     expect((await s.status(own.body.contribution_id, at))?.score?.points).toBe("80");
     // The week-1 original keeps its points.
     expect((await s.status(first.body.contribution_id, at))?.score?.points).toBe("80");
+    // Each week-2 post was compared once and the answer stored: earlier weeks never change.
+    const stored = await t.db
+      .select({
+        contributionId: dailyPosts.contributionId,
+        copyOf: dailyPosts.earlierCopyOf,
+        checkedAt: dailyPosts.earlierCopyCheckedAt,
+      })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.communityId, s.community.id));
+    const byId = new Map(stored.map((r) => [r.contributionId, r]));
+    for (const copy of [again, near]) {
+      expect(byId.get(copy.body.contribution_id)?.copyOf).toBe(first.body.contribution_id);
+      expect(byId.get(copy.body.contribution_id)?.checkedAt).toBeInstanceOf(Date);
+    }
+    expect(byId.get(own.body.contribution_id)).toMatchObject({ copyOf: null });
+    expect(byId.get(own.body.contribution_id)?.checkedAt).toBeInstanceOf(Date);
+    // Week 1 had no earlier week, so nothing it repeats.
+    expect(byId.get(first.body.contribution_id)).toMatchObject({ copyOf: null });
   });
 
   it("reports a post the week closed on before its score as unscored", async () => {

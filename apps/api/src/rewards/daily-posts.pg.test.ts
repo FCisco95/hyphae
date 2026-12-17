@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, RubricSchema } from "@hyphae/core";
 import { communities, createDb, dailyPosts, organicMembers, tasks } from "@hyphae/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -164,8 +164,9 @@ describe("a daily post and its evaluation job commit together", () => {
     }[];
   const inTx: QueueEvaluationIn = (tx, job, startAfter) =>
     boss.send(queue, job, { startAfter, db: submissionQueueDb(tx) });
+  const scoresAfterMs = (us: string) => Date.parse(us.replace(/(\.\d{3})\d{3}Z$/, "$1Z"));
 
-  it("queues the evaluation in the admission's transaction, after the reach window", async () => {
+  it("queues the evaluation in the admission's transaction, to start at scores_after", async () => {
     const c = await community();
     const r = await send(a, c.id, request(), inTx);
     if (r.status !== 201) throw new Error(JSON.stringify(r));
@@ -173,9 +174,31 @@ describe("a daily post and its evaluation job commit together", () => {
     expect(jobs.map((j) => j.data)).toEqual([
       { communityId: c.id, target: { contributionId: r.body.contribution_id } },
     ]);
+    expect(jobs[0]?.startAfter.getTime()).toBe(scoresAfterMs(r.body.scores_after));
     const wait = (jobs[0]?.startAfter.getTime() ?? 0) - Date.now();
     expect(wait).toBeGreaterThan(23 * HOUR);
     expect(wait).toBeLessThan(25 * HOUR);
+  });
+
+  it("starts the job at scores_after even when the admission waited for the community lock", async () => {
+    const c = await community();
+    // Another reward writer holds the community lock for two seconds; the admission's transaction
+    // starts before it gets the lock, and reads its clock after.
+    let locked!: () => void;
+    const held = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const holder = b.transaction(async (tx) => {
+      await tx.execute(sql`select id from communities where id = ${c.id} for no key update`);
+      locked();
+      await tx.execute(sql`select pg_sleep(2)`);
+    });
+    await held;
+    const r = await send(a, c.id, request(), inTx);
+    await holder;
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const [job] = await jobsFor(r.body.contribution_id);
+    expect(job?.startAfter.getTime()).toBe(scoresAfterMs(r.body.scores_after));
   });
 
   it("leaves neither post nor job when anything after the insert fails", async () => {

@@ -33,11 +33,13 @@ beforeAll(async () => {
 });
 afterAll(async () => t.close());
 
-let queued: { job: { communityId: string; target: EvaluationTarget }; startAfter: number }[];
+let queued: { job: { communityId: string; target: EvaluationTarget }; startAfter: Date }[];
 let failQueue = false;
+let refuseJob = false;
 beforeEach(() => {
   queued = [];
   failQueue = false;
+  refuseJob = false;
 });
 
 // The queue insert runs in the admission's own transaction: it sees the rows it is queued for.
@@ -56,7 +58,10 @@ const service = () =>
         );
       if (!own) throw new Error("queued outside the admission's transaction");
       if (failQueue) throw new Error("queue down");
+      // pg-boss answers null when its insert returned no row.
+      if (refuseJob) return null;
       queued.push({ job, startAfter });
+      return `job-${queued.length}`;
     },
   });
 
@@ -144,12 +149,16 @@ describe("the daily-post routes with the switch on", () => {
     expect(r.status).toBe(201);
     expect(r.headers.get("cache-control")).toBe("no-store");
     const body = DailyPostAcceptedSchema.parse(await r.json());
+    // The job starts at scores_after itself, not after a delay counted from some other clock.
     expect(queued).toEqual([
       {
         job: { communityId: lane.community.id, target: { contributionId: body.contribution_id } },
-        startAfter: 86_400,
+        startAfter: new Date(NOW.getTime() + 86_400_000),
       },
     ]);
+    expect(body.scores_after).toBe(
+      new Date(NOW.getTime() + 86_400_000).toISOString().replace("Z", "000Z"),
+    );
     // The answer holds across a replay, which queues nothing.
     const [row] = await t.db
       .select()
@@ -158,25 +167,32 @@ describe("the daily-post routes with the switch on", () => {
     expect(row?.response).toEqual(body);
   });
 
-  it("admits nothing when its queue insert fails (503), so the retry is admitted and queued", async () => {
-    const req = request();
-    failQueue = true;
-    const r = await call("POST", postPath(lane.community.mint), req);
-    expect(r.status).toBe(503);
-    expect(await r.json()).toEqual({ error: "unavailable" });
-    const none = await t.db
-      .select({ id: dailyPosts.id })
-      .from(dailyPosts)
-      .where(eq(dailyPosts.xPostId, req.x_post_id));
-    expect(none).toEqual([]);
-    expect(queued).toEqual([]);
+  it.each([
+    ["throws", () => (failQueue = true)],
+    ["accepts no job", () => (refuseJob = true)],
+  ])(
+    "admits nothing when its queue insert %s (503), so the retry is admitted and queued",
+    async (_, fail) => {
+      const req = request();
+      fail();
+      const r = await call("POST", postPath(lane.community.mint), req);
+      expect(r.status).toBe(503);
+      expect(await r.json()).toEqual({ error: "unavailable" });
+      const none = await t.db
+        .select({ id: dailyPosts.id })
+        .from(dailyPosts)
+        .where(eq(dailyPosts.xPostId, req.x_post_id));
+      expect(none).toEqual([]);
+      expect(queued).toEqual([]);
 
-    failQueue = false;
-    const retry = await call("POST", postPath(lane.community.mint), req);
-    expect(retry.status).toBe(201);
-    const body = DailyPostAcceptedSchema.parse(await retry.json());
-    expect(queued.map((q) => q.job.target)).toEqual([{ contributionId: body.contribution_id }]);
-  });
+      failQueue = false;
+      refuseJob = false;
+      const retry = await call("POST", postPath(lane.community.mint), req);
+      expect(retry.status).toBe(201);
+      const body = DailyPostAcceptedSchema.parse(await retry.json());
+      expect(queued.map((q) => q.job.target)).toEqual([{ contributionId: body.contribution_id }]);
+    },
+  );
 
   it("replays the first answer for the same request and refuses another body under its key", async () => {
     const req = request();

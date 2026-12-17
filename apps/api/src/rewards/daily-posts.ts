@@ -1,4 +1,5 @@
 import {
+  copyKey,
   type DailyPostRules,
   exactPoints,
   NO_REACH_BPS,
@@ -158,15 +159,17 @@ async function replayOf(
   return { status: 201, body: row.response as DailyPostAccepted };
 }
 
-// Queues an admitted post's evaluation inside the admission's own transaction, to start after
-// `startAfter` seconds (reward-send.ts sendEvaluationIn). The post and its job commit together
-// or not at all: a post admitted minutes before the week closes cannot lose its score to a
-// queue insert lost after the commit, which the recovery sweep would find only after the close.
+// Queues an admitted post's evaluation inside the admission's own transaction, to start at
+// `startAfter`, an instant (reward-send.ts sendEvaluationIn), and answers the job's id or null
+// when the queue took none. The post and its job commit together or not at all: a post admitted
+// minutes before the week closes cannot lose its score to a queue insert lost after the commit,
+// which the recovery sweep would find only after the close. An instant, not a delay: the queue
+// counts a delay from its transaction's start, before the community lock was waited for.
 export type QueueEvaluationIn = (
   tx: Db,
   job: { communityId: string; target: EvaluationTarget },
-  startAfter: number,
-) => Promise<unknown>;
+  startAfter: Date,
+) => Promise<string | null>;
 
 export interface AdmitDailyPostInput {
   communityId: string;
@@ -336,6 +339,7 @@ export async function admitDailyPost(
         xHandle: request.x_handle,
         postedAt: new Date(request.posted_at),
         response: body,
+        copyLength: copyKey(request.text).chars.length,
         createdAt: now,
       })
       .returning({ id: dailyPosts.id });
@@ -348,14 +352,15 @@ export async function admitDailyPost(
         beforeScore: true,
       });
     }
-    // Last, so a failed insert rolls back everything above and Organic's retry starts afresh.
+    // Last, so a failed or refused insert rolls back everything above and Organic's retry starts
+    // afresh.
     if (input.queue) {
-      const startAfter = Math.max(0, Math.ceil((scoreAfter.getTime() - now.getTime()) / 1000));
-      await input.queue(
+      const job = await input.queue(
         tx,
         { communityId, target: { contributionId: intake.contributionId } },
-        startAfter,
+        scoreAfter,
       );
+      if (!job) throw new Error("daily-post: the queue took no evaluation job");
     }
     return { status: 201, body, intake };
   });
