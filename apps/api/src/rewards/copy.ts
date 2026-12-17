@@ -304,7 +304,7 @@ export async function runCopyCheck(
 
 // Daily posts whose copy answer is still missing a grace after admission, in weeks still open,
 // under a configuration that needs one: their copy-check job was lost, so the sweep queues it
-// again (the queue keeps one waiting per post, and a run resumes from the stored progress). A
+// again (the queue keeps one created job per post, and a run resumes from the stored progress). A
 // database without migration 0024, or where no configuration has daily posts, is never asked
 // for daily_posts, so the sweep runs as before.
 export async function strandedCopyChecks(

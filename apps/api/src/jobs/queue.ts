@@ -1,6 +1,7 @@
 import { PgBoss } from "pg-boss";
 import { env } from "../env.js";
 import { GATE_READY_QUEUE_OPTIONS } from "../payout/gate-ready-notify.js";
+import { COPY_QUEUE_OPTIONS } from "./copy-queue.js";
 
 export const QUEUES = {
   score: "score",
@@ -40,19 +41,9 @@ export async function startQueue() {
     retryBackoff: true,
     expireInSeconds: 180,
   });
-  // A daily post's cross-week copy check (rewards/copy.ts runCopyCheck): at most one job waiting
-  // and one running per post (stately, singletonKey = its contribution), so a running part can
-  // queue the next and the sweep's re-send never piles up; one worker consumer, apart from
-  // scoring. Each run reads a bounded part of the history under statement and lock timeouts; the
-  // job's signal stops a run past its expiry between pages, but delivery is at least once and a run
-  // may still commit after it (runCopyCheck is correct either way). A failed run is retried soon,
-  // without backing off, since a post near the close has little time.
-  await boss.createQueue(QUEUES.dailyPostCopy, {
-    policy: "stately",
-    retryLimit: 5,
-    retryDelay: 5,
-    expireInSeconds: 120,
-  });
+  // A daily post's cross-week copy check (rewards/copy.ts runCopyCheck), one worker consumer apart
+  // from scoring; the policy and why: jobs/copy-queue.ts.
+  await boss.createQueue(QUEUES.dailyPostCopy, COPY_QUEUE_OPTIONS);
   await boss.createQueue(QUEUES.rewardRetrieval, { retryLimit: 2, expireInSeconds: 60 });
   // Telegram delivery retries on its own; a failed message never re-runs scoring.
   await boss.createQueue(QUEUES.rewardNotify, {

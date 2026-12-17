@@ -9,7 +9,7 @@ import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
-import { queueCopyCheckOn } from "../jobs/copy-queue.js";
+import { COPY_QUEUE_OPTIONS, queueCopyCheckOn } from "../jobs/copy-queue.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
 import { runCopyCheck } from "./copy.js";
@@ -236,13 +236,8 @@ describe("a daily post's copy-check job", () => {
     boss = new PgBoss({ connectionString: url, schema });
     boss.on("error", () => {});
     await boss.start();
-    // As jobs/queue.ts creates it: at most one waiting and one running per post.
-    await boss.createQueue(queue, {
-      policy: "stately",
-      retryLimit: 5,
-      retryDelay: 5,
-      expireInSeconds: 120,
-    });
+    // As jobs/queue.ts creates it.
+    await boss.createQueue(queue, COPY_QUEUE_OPTIONS);
   });
   afterAll(async () => {
     await boss.stop({ graceful: false });
@@ -276,12 +271,7 @@ describe("a daily post's copy-check job", () => {
 
   it("raises every waiting job of a post once it is due, and the default would not", async () => {
     const own = `${queue}-due`;
-    await boss.createQueue(own, {
-      policy: "stately",
-      retryLimit: 5,
-      retryDelay: 5,
-      expireInSeconds: 120,
-    });
+    await boss.createQueue(own, COPY_QUEUE_OPTIONS);
     const job = { communityId: randomUUID(), contributionId: randomUUID() };
     const part = () => boss.send(own, job, { singletonKey: job.contributionId, priority: 0 });
     expect(await part()).not.toBeNull();
@@ -316,12 +306,7 @@ describe("a daily post's copy-check job", () => {
   // it returns, whichever attempt holds it by then.
   it("hands on a job of its own even when its own job went back to retry", async () => {
     const own = `${queue}-stale`;
-    await boss.createQueue(own, {
-      policy: "stately",
-      retryLimit: 5,
-      retryDelay: 0,
-      expireInSeconds: 120,
-    });
+    await boss.createQueue(own, { ...COPY_QUEUE_OPTIONS, retryDelay: 0 });
     const job = { communityId: randomUUID(), contributionId: randomUUID() };
     await boss.send(own, job, { singletonKey: job.contributionId });
     // The stale run's job expires while it runs (as the supervisor fails it): back to retry.
@@ -357,6 +342,30 @@ describe("a daily post's copy-check job", () => {
     expect(await live()).toEqual([
       { id: expect.not.stringMatching(stale.id), state: "created", priority: 1 },
     ]);
+  });
+
+  // The run's own job expired into retry (due in five seconds) and its next part is taken first.
+  it("keeps a failed next part's own retry beside the run's own retrying job", async () => {
+    const own = `${queue}-budget`;
+    await boss.createQueue(own, COPY_QUEUE_OPTIONS);
+    const job = { communityId: randomUUID(), contributionId: randomUUID() };
+    await boss.send(own, job, { singletonKey: job.contributionId });
+    const [stale] = await boss.fetch(own);
+    if (!stale) throw new Error("no job");
+    await boss.fail(own, stale.id);
+    await a.transaction(async (tx) => {
+      await queueCopyCheckOn(boss, own, job, 1, submissionQueueDb(tx));
+    });
+    const [next] = await boss.fetch(own);
+    if (!next) throw new Error("no next part");
+    expect(next.id).not.toBe(stale.id);
+    // A transient error in the next part: it waits to retry on its own budget, not failed for good.
+    await boss.fail(own, next.id);
+    const states = new Map(
+      (await boss.findJobs(own, { data: job })).map((j) => [j.id, j.state] as const),
+    );
+    expect(states.get(stale.id)).toBe("retry");
+    expect(states.get(next.id)).toBe("retry");
   });
 
   it("leaves neither post nor job when the copy-check insert takes none", async () => {

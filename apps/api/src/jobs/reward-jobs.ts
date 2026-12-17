@@ -158,9 +158,9 @@ export async function retrieveEvidence(job: RewardRetrievalJob): Promise<void> {
 // Longer than the reconciliation horizon and the last retrieval delay, so the sweep does not
 // duplicate a job that is merely waiting.
 const RECOVERY_GRACE_MS = 10 * 60_000;
-// A copy check's re-send can never pile up (the queue keeps one waiting per post, and a run beside
-// another is serialized and idempotent: rewards/copy.ts runCopyCheck), so its grace is short: a post
-// admitted minutes before its week closes still gets a sweep.
+// A copy check's re-send can never pile up (the queue keeps one created job per post, and a run
+// beside another is serialized and idempotent: rewards/copy.ts runCopyCheck), so its grace is
+// short: a post admitted minutes before its week closes still gets a sweep.
 export const COPY_CHECK_GRACE_MS = 60_000;
 
 // Scheduled sweep: re-queues work whose queue insert was lost after its commit (F1–F3). The
