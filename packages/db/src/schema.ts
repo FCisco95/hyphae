@@ -4,6 +4,7 @@ import {
   bigint,
   boolean,
   check,
+  date,
   index,
   integer,
   jsonb,
@@ -55,7 +56,8 @@ export const members = pgTable(
     communityId: uuid("community_id")
       .notNull()
       .references(() => communities.id),
-    telegramUserId: bigint("telegram_user_id", { mode: "bigint" }).notNull(),
+    // Null for a member known only by Organic (organic_members, a daily post).
+    telegramUserId: bigint("telegram_user_id", { mode: "bigint" }),
     telegramUsername: text("telegram_username"),
     // Null until the member links a wallet: a member may earn first (ruled 2026-10-07). Payment
     // reads the signed link valid at the close from member_wallet_links, never this column.
@@ -79,25 +81,58 @@ export const members = pgTable(
 export const taskKind = pgEnum("task_kind", ["raid", "open"]);
 export const taskStatus = pgEnum("task_status", ["proposed", "rejected", "open", "closed"]);
 
-export const tasks = pgTable("tasks", {
-  id: id(),
-  communityId: uuid("community_id")
-    .notNull()
-    .references(() => communities.id),
-  kind: taskKind("kind").notNull(),
-  status: taskStatus("status").notNull(),
-  targetUrl: text("target_url"),
-  targetText: text("target_text"),
-  targetAuthor: text("target_author"),
-  brief: text("brief").notNull().default(""),
-  opensAt: timestamp("opens_at", { withTimezone: true }).notNull(),
-  closesAt: timestamp("closes_at", { withTimezone: true }).notNull(),
-  proposedBy: uuid("proposed_by").references(() => members.id),
-  proposalScore: integer("proposal_score"),
-  proposalReasoning: text("proposal_reasoning"),
-  telegramMessageId: integer("telegram_message_id"),
-  createdAt: createdAt(),
-});
+export const tasks = pgTable(
+  "tasks",
+  {
+    id: id(),
+    communityId: uuid("community_id")
+      .notNull()
+      .references(() => communities.id),
+    kind: taskKind("kind").notNull(),
+    status: taskStatus("status").notNull(),
+    targetUrl: text("target_url"),
+    targetText: text("target_text"),
+    targetAuthor: text("target_author"),
+    brief: text("brief").notNull().default(""),
+    opensAt: timestamp("opens_at", { withTimezone: true }).notNull(),
+    closesAt: timestamp("closes_at", { withTimezone: true }).notNull(),
+    proposedBy: uuid("proposed_by").references(() => members.id),
+    proposalScore: integer("proposal_score"),
+    proposalReasoning: text("proposal_reasoning"),
+    telegramMessageId: integer("telegram_message_id"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    // A daily-post task: kind `open` with no target post and no announcement, one per community
+    // and UTC day. Older `open` briefs carry a post or an announcement and are not covered.
+    uniqueIndex("tasks_daily_post_day")
+      .on(t.communityId, t.opensAt)
+      .where(sql`${t.kind} = 'open' and ${t.targetUrl} is null and ${t.telegramMessageId} is null`),
+  ],
+);
+
+// The member an Organic user's daily posts are credited to, per community. A table of its own, so
+// the members row (read everywhere) is unchanged and an image runs before migration 0024. Written
+// once under the community lock with the member row it names; never updated. Organic is trusted
+// for the id only because its requests are signed.
+export const organicMembers = pgTable(
+  "organic_members",
+  {
+    id: id(),
+    communityId: uuid("community_id")
+      .notNull()
+      .references(() => communities.id),
+    organicUserId: uuid("organic_user_id").notNull(),
+    memberId: uuid("member_id")
+      .notNull()
+      .references(() => members.id),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("organic_members_user").on(t.communityId, t.organicUserId),
+    uniqueIndex("organic_members_member").on(t.memberId),
+  ],
+);
 
 // Private, voluntary raid alerts. These rows grant no task, scoring or reward authority.
 export const raidSubscriptions = pgTable(
@@ -241,7 +276,8 @@ export const contributions = pgTable(
     url: text("url"),
     text: text("text").notNull(),
     oembed: jsonb("oembed"),
-    telegramMessageId: integer("telegram_message_id").notNull(),
+    // Null for a daily post Organic sent, which has no Telegram message.
+    telegramMessageId: integer("telegram_message_id"),
     submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("contributions_community_submitted").on(t.communityId, t.submittedAt)],
@@ -1335,6 +1371,80 @@ export const distributionPublicationEpochMembers = pgTable(
     check(
       "distribution_publication_epoch_members_hash",
       sql`${t.manifestHash} = ${taggedHashSql("hyphae/member-epoch/v1", t.manifest)}`,
+    ),
+  ],
+);
+
+// A member's daily post that Organic checked and forwarded (contract addendum 2026-12-17). One row
+// per admitted post, written in the transaction that admits its contribution, never updated.
+// Organic answers for the checks; Hyphae keeps what it was told, keyed for the three limits: one
+// post per member and day (Organic's local date), one admission per X post, one member per X
+// account (checked under the community lock).
+export const dailyPosts = pgTable(
+  "daily_posts",
+  {
+    id: id(),
+    communityId: uuid("community_id")
+      .notNull()
+      .references(() => communities.id),
+    memberId: uuid("member_id")
+      .notNull()
+      .references(() => members.id),
+    contributionId: uuid("contribution_id")
+      .notNull()
+      .references(() => contributions.id),
+    // The community's open task for the UTC day of admission, for display only.
+    taskId: uuid("task_id").references(() => tasks.id),
+    idempotencyKey: uuid("idempotency_key").notNull(),
+    requestHash: text("request_hash").notNull(),
+    keyId: text("key_id").notNull(),
+    organicUserId: uuid("organic_user_id").notNull(),
+    localDate: date("local_date", { mode: "string" }).notNull(),
+    xPostId: text("x_post_id").notNull(),
+    xAuthorId: text("x_author_id").notNull(),
+    xHandle: text("x_handle").notNull(),
+    postedAt: timestamp("posted_at", { withTimezone: true }).notNull(),
+    // The first answer, returned again for the same request.
+    response: jsonb("response").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("daily_posts_key").on(t.communityId, t.idempotencyKey),
+    uniqueIndex("daily_posts_contribution").on(t.contributionId),
+    uniqueIndex("daily_posts_member_day").on(t.memberId, t.localDate),
+    uniqueIndex("daily_posts_x_post").on(t.communityId, t.xPostId),
+    index("daily_posts_x_author").on(t.communityId, t.xAuthorId),
+    check("daily_posts_hash", sql`${t.requestHash} ~ '^[0-9a-f]{64}$'`),
+    check(
+      "daily_posts_x_ids",
+      sql`${t.xPostId} ~ '^[1-9][0-9]{0,24}$' and ${t.xAuthorId} ~ '^[1-9][0-9]{0,24}$'`,
+    ),
+  ],
+);
+
+// Reach snapshots of a daily post, as Organic read them from X. Insert-only: the latest
+// measured_at among those received before the post's first decision sets its reach bonus; later
+// ones are shown only. before_score is decided under the community lock when the row is written.
+export const dailyPostReach = pgTable(
+  "daily_post_reach",
+  {
+    id: id(),
+    dailyPostId: uuid("daily_post_id")
+      .notNull()
+      .references(() => dailyPosts.id),
+    impressions: bigint("impressions", { mode: "bigint" }).notNull(),
+    likes: bigint("likes", { mode: "bigint" }).notNull(),
+    reposts: bigint("reposts", { mode: "bigint" }).notNull(),
+    replies: bigint("replies", { mode: "bigint" }).notNull(),
+    measuredAt: timestamp("measured_at", { withTimezone: true, precision: 3 }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+    beforeScore: boolean("before_score").notNull(),
+  },
+  (t) => [
+    uniqueIndex("daily_post_reach_measured").on(t.dailyPostId, t.measuredAt),
+    check(
+      "daily_post_reach_counts",
+      sql`${t.impressions} >= 0 and ${t.likes} >= 0 and ${t.reposts} >= 0 and ${t.replies} >= 0`,
     ),
   ],
 );

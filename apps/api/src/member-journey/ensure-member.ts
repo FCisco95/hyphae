@@ -1,4 +1,4 @@
-import { type Db, members } from "@hyphae/db";
+import { communities, type Db, members, organicMembers } from "@hyphae/db";
 import { and, eq } from "drizzle-orm";
 
 export type Member = typeof members.$inferSelect;
@@ -30,4 +30,59 @@ export async function ensureMember(
   });
   if (!member) throw new Error("ensureMember: no member row after insert");
   return member;
+}
+
+// The member an Organic user's daily posts are credited to in a community, if any yet.
+export async function findOrganicMember(
+  db: Db,
+  input: { communityId: string; organicUserId: string },
+): Promise<Member | undefined> {
+  const [linked] = await db
+    .select({ member: members })
+    .from(organicMembers)
+    .innerJoin(members, eq(members.id, organicMembers.memberId))
+    .where(
+      and(
+        eq(organicMembers.communityId, input.communityId),
+        eq(organicMembers.organicUserId, input.organicUserId),
+      ),
+    );
+  return linked?.member;
+}
+
+// The member Organic's daily posts are credited to: known by the Organic user id alone
+// (organic_members), created without a Telegram account or a wallet on the first post. Organic is
+// trusted for the id only because its requests are signed. The community row's NO KEY UPDATE lock
+// (the reward lock, already held inside a daily-post admission) serializes first posts, so the
+// member row and its Organic link are written once, together.
+export async function ensureOrganicMember(
+  db: Db,
+  input: { communityId: string; organicUserId: string },
+): Promise<Member> {
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: communities.id })
+      .from(communities)
+      .where(eq(communities.id, input.communityId))
+      .for("no key update");
+    const linked = await findOrganicMember(tx, input);
+    if (linked) return linked;
+    const [member] = await tx
+      .insert(members)
+      .values({
+        communityId: input.communityId,
+        telegramUserId: null,
+        wallet: null,
+        linkMethod: null,
+        linkedAt: null,
+      })
+      .returning();
+    if (!member) throw new Error("ensureOrganicMember: member insert returned nothing");
+    await tx.insert(organicMembers).values({
+      communityId: input.communityId,
+      organicUserId: input.organicUserId,
+      memberId: member.id,
+    });
+    return member;
+  });
 }

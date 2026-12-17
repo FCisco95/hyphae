@@ -169,6 +169,13 @@
       "when": 1793741105358,
       "tag": "0023_payout_policies_and_distributions",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797473226027,
+      "tag": "0024_daily_posts",
+      "breakpoints": true
     }
   ]
 }

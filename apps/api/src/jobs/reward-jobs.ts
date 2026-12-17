@@ -226,6 +226,18 @@ export async function notifyReward(job: RewardNotifyJob): Promise<void> {
     return;
   }
   const target = scoreTarget(await loadScoreTarget(db, job.contributionId), raidCardsOn());
+  // A daily post Organic sent has no Telegram message to answer; Organic reads its score. The
+  // recovery sweep never re-sends these (rewards/recovery.ts).
+  if (!target) {
+    console.log(
+      JSON.stringify({
+        job: "reward-notify",
+        contributionId: job.contributionId,
+        status: "no_telegram",
+      }),
+    );
+    return;
+  }
   const send = () =>
     telegramCall(bot.token, async () => {
       try {

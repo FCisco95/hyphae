@@ -59,8 +59,8 @@ export async function seedCommunity(db: Db) {
       linkMethod: "paste",
     })
     .returning();
-  if (!member) throw new Error("seed: member");
-  return { community, member };
+  if (!member?.telegramUserId) throw new Error("seed: member");
+  return { community, member: { ...member, telegramUserId: member.telegramUserId } };
 }
 
 export async function seedTask(db: Db, communityId: string, opensAt: Date) {

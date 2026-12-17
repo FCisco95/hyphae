@@ -19,6 +19,7 @@ describe("score route", () => {
 
   it("sends a reply or quote back to the member privately, naming the raid", () => {
     const target = scoreTarget({ ...row, kind: "quote" }, true);
+    if (!target) throw new Error("no target");
     expect(target).toEqual({
       chatId: 42,
       replyTo: null,
@@ -31,13 +32,24 @@ describe("score route", () => {
   });
 
   it("keeps group text work in the group, and names no raid it lacks", () => {
-    expect(scoreTarget({ ...row, kind: "text" }, true).private).toBe(false);
-    expect(scoreTarget({ ...row, kind: "reply", raidHandle: null }, true).prefix).toBe(
+    expect(scoreTarget({ ...row, kind: "text" }, true)?.private).toBe(false);
+    expect(scoreTarget({ ...row, kind: "reply", raidHandle: null }, true)?.prefix).toBe(
       "Your reply:",
     );
-    expect(scoreText(scoreTarget({ ...row, kind: "text" }, true), "Score 5/100")).toBe(
-      "Score 5/100",
-    );
+    const text = scoreTarget({ ...row, kind: "text" }, true);
+    if (!text) throw new Error("no target");
+    expect(scoreText(text, "Score 5/100")).toBe("Score 5/100");
+  });
+
+  it("has no Telegram target for a daily post Organic sent, cards on or off", () => {
+    for (const cards of [true, false]) {
+      expect(
+        scoreTarget({ ...row, kind: "post", messageId: null, memberUserId: null }, cards),
+      ).toBe(null);
+      expect(scoreTarget({ ...row, kind: "post", messageId: null }, cards)).toBe(null);
+    }
+    // A Telegram reply whose member has no Telegram id cannot be answered privately.
+    expect(scoreTarget({ ...row, kind: "reply", memberUserId: null }, true)).toBe(null);
   });
 });
 

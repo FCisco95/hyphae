@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { communities, createDb, members, memberWalletLinks } from "@hyphae/db";
+import {
+  communities,
+  createDb,
+  members,
+  memberWalletLinks,
+  organicMembers,
+  tasks,
+} from "@hyphae/db";
 import { consumeWalletProof, createVerificationRequest, parseProjectId } from "@organichub/verify";
 import { and, eq } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -9,7 +16,7 @@ import { openLinkSession, resolveLinkSession } from "../link/session.js";
 import { createLinkStore } from "../link/store.js";
 import { testTenant as tenant, testWallet } from "../link/test-wallet.js";
 import { rubric } from "../rewards/test-db.js";
-import { ensureMember } from "./ensure-member.js";
+import { ensureMember, ensureOrganicMember } from "./ensure-member.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
 if (!url) throw new Error("Use disposable test:pg runner");
@@ -110,5 +117,55 @@ describe("earn first on real Postgres", () => {
     expect(links.map((l) => [l.wallet, l.method, l.validTo])).toEqual([
       [w.address, "signature", null],
     ]);
+  });
+});
+
+describe("migration 0024 on real Postgres", () => {
+  it("two first daily posts at once make one Organic member", async () => {
+    const c = await community();
+    const organicUserId = randomUUID();
+    const [x, y] = await Promise.all([
+      ensureOrganicMember(a, { communityId: c.id, organicUserId }),
+      ensureOrganicMember(b, { communityId: c.id, organicUserId }),
+    ]);
+    expect(x.id).toBe(y.id);
+    expect(x.telegramUserId).toBeNull();
+    const links = await a.select().from(organicMembers).where(eq(organicMembers.communityId, c.id));
+    expect(links).toHaveLength(1);
+  });
+
+  it("an Organic member and a Telegram member live side by side", async () => {
+    const c = await community();
+    const tg = await ensureMember(a, {
+      communityId: c.id,
+      telegramUserId: 612n,
+      telegramUsername: null,
+    });
+    const org = await ensureOrganicMember(a, { communityId: c.id, organicUserId: randomUUID() });
+    expect(tg.id).not.toBe(org.id);
+    expect(org.telegramUserId).toBeNull();
+  });
+
+  it("allows one daily-post task per community and UTC day, and leaves raids and older briefs alone", async () => {
+    const c = await community();
+    const day = new Date("2026-12-17T00:00:00.000Z");
+    const open = {
+      communityId: c.id,
+      kind: "open" as const,
+      status: "open" as const,
+      brief: "Daily post",
+      opensAt: day,
+      closesAt: new Date(day.getTime() + 86_400_000),
+    };
+    await a.insert(tasks).values(open);
+    await expect(a.insert(tasks).values(open)).rejects.toHaveProperty(
+      "cause.message",
+      expect.stringContaining("tasks_daily_post_day"),
+    );
+    await a.insert(tasks).values({ ...open, kind: "raid" });
+    await a.insert(tasks).values({ ...open, kind: "raid" });
+    // An older open brief with a post or an announcement is not a daily-post task.
+    await a.insert(tasks).values({ ...open, targetUrl: "https://x.com/a/status/1" });
+    await a.insert(tasks).values({ ...open, telegramMessageId: 9 });
   });
 });

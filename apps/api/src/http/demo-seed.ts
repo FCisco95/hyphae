@@ -156,6 +156,7 @@ export async function seedAuditDemo(db: Db, now: Date): Promise<AuditDemo> {
   if (!community) throw new Error("demo: community");
   const communityId = community.id;
 
+  const SIGNED_TELEGRAM_ID = 987654321987n;
   // Real addresses, so the routes that check a wallet serve them.
   const signedWallet = getAddressDecoder().decode(randomBytes(32));
   const pastedWallet = getAddressDecoder().decode(randomBytes(32));
@@ -164,7 +165,7 @@ export async function seedAuditDemo(db: Db, now: Date): Promise<AuditDemo> {
     .values([
       {
         communityId,
-        telegramUserId: 987654321987n,
+        telegramUserId: SIGNED_TELEGRAM_ID,
         telegramUsername: "tg_secret_user",
         wallet: signedWallet,
         linkMethod: "signature",
@@ -184,7 +185,7 @@ export async function seedAuditDemo(db: Db, now: Date): Promise<AuditDemo> {
   await seedSignedLink(db, {
     communityId,
     memberId: signed.id,
-    telegramUserId: signed.telegramUserId,
+    telegramUserId: SIGNED_TELEGRAM_ID,
     wallet: signedWallet,
     tokenDigest: `demo-${suffix}`,
     linkedAt,

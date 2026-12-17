@@ -109,6 +109,8 @@ export async function scoreContribution({ contributionId, force }: ScoreJob): Pr
     },
     raidCardsOn(),
   );
+  // The legacy lane takes Telegram work only; anything else has no message to answer.
+  if (!target) return;
   // The score is stored; a Telegram hiccup must not fail the job into a second paid run.
   try {
     await telegramCall(bot.token, () =>
@@ -137,6 +139,7 @@ export async function scoreContribution({ contributionId, force }: ScoreJob): Pr
 
 export async function notifyScoringFailed(contributionId: string): Promise<void> {
   const target = scoreTarget(await loadScoreTarget(db, contributionId), raidCardsOn());
+  if (!target) return;
   await telegramCall(bot.token, () =>
     bot.api.sendMessage(
       target.chatId,

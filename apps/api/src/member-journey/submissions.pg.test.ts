@@ -78,8 +78,8 @@ async function seedJourneyCommunity() {
       linkMethod: "paste",
     })
     .returning();
-  if (!member) throw new Error("member");
-  return { community, member };
+  if (!member?.telegramUserId) throw new Error("member");
+  return { community, member: { ...member, telegramUserId: member.telegramUserId } };
 }
 async function setup() {
   // This suite shares the disposable database with existing reward tests.

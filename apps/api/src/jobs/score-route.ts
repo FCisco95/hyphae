@@ -3,9 +3,10 @@ import { eq } from "drizzle-orm";
 
 export interface ScoreTargetRow {
   chatId: bigint;
-  messageId: number;
+  // Null for a daily post Organic sent: no Telegram message, and maybe no Telegram member.
+  messageId: number | null;
   kind: "reply" | "quote" | "post" | "text";
-  memberUserId: bigint;
+  memberUserId: bigint | null;
   raidHandle: string | null;
 }
 
@@ -18,9 +19,12 @@ export interface ScoreTarget {
 }
 
 // Replies and quotes are submitted privately, so with raid cards on their scores go back to the
-// member's private chat. A text /submit in the group keeps its threaded group reply.
-export function scoreTarget(row: ScoreTargetRow, privateScores: boolean): ScoreTarget {
-  if (privateScores && (row.kind === "reply" || row.kind === "quote"))
+// member's private chat. A text /submit in the group keeps its threaded group reply. Work that
+// did not come through Telegram has no message here: Organic reads its score instead (null).
+export function scoreTarget(row: ScoreTargetRow, privateScores: boolean): ScoreTarget | null {
+  if (row.messageId === null) return null;
+  if (privateScores && (row.kind === "reply" || row.kind === "quote")) {
+    if (row.memberUserId === null) return null;
     return {
       chatId: Number(row.memberUserId),
       replyTo: null,
@@ -29,6 +33,7 @@ export function scoreTarget(row: ScoreTargetRow, privateScores: boolean): ScoreT
         ? `Your ${row.kind} on the @${row.raidHandle} raid:`
         : `Your ${row.kind}:`,
     };
+  }
   return { chatId: Number(row.chatId), replyTo: row.messageId, private: false, prefix: null };
 }
 
