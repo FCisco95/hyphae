@@ -43,9 +43,10 @@ export async function startQueue() {
   // A daily post's cross-week copy check (rewards/copy.ts runCopyCheck): at most one job waiting
   // and one running per post (stately, singletonKey = its contribution), so a running part can
   // queue the next and the sweep's re-send never piles up; one worker consumer, apart from
-  // scoring. Each run reads a bounded part of the history under statement and lock timeouts, and
-  // writes nothing past its expiry (the job's signal); a failed run is retried soon, without
-  // backing off, since a post near the close has little time.
+  // scoring. Each run reads a bounded part of the history under statement and lock timeouts; the
+  // job's signal stops a run past its expiry between pages, but delivery is at least once and a run
+  // may still commit after it (runCopyCheck is correct either way). A failed run is retried soon,
+  // without backing off, since a post near the close has little time.
   await boss.createQueue(QUEUES.dailyPostCopy, {
     policy: "stately",
     retryLimit: 5,

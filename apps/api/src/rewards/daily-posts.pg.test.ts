@@ -9,6 +9,7 @@ import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DailyPostRequest } from "../integrations/daily-posts-contract.js";
 import { sha256Hex } from "../integrations/hmac.js";
+import { queueCopyCheckOn } from "../jobs/copy-queue.js";
 import { submissionQueueDb } from "../member-journey/queue-db.js";
 import { bootstrapRewardEpochs, buildRewardConfigPayload } from "./config.js";
 import { runCopyCheck } from "./copy.js";
@@ -246,13 +247,9 @@ describe("a daily post's copy-check job", () => {
   afterAll(async () => {
     await boss.stop({ graceful: false });
   });
-  // As jobs/reward-send.ts sends it: a post due to be scored raises any waiting job of the post.
-  const inTx: QueueCopyCheckIn = async (tx, job, priority) => {
-    const options = { singletonKey: job.contributionId, db: submissionQueueDb(tx) };
-    if (priority <= 0) return boss.send(queue, job, options);
-    const queued = await boss.upsert(queue, job, { ...options, priority, match: "all" });
-    return queued.jobs[0] ?? null;
-  };
+  // jobs/reward-send.ts sendCopyCheckIn, on this test's pg-boss.
+  const inTx: QueueCopyCheckIn = (tx, job, priority) =>
+    queueCopyCheckOn(boss, queue, job, priority, submissionQueueDb(tx));
 
   it("is queued once in the admission's transaction; a running part can queue the next", async () => {
     const c = await community();
@@ -264,16 +261,11 @@ describe("a daily post's copy-check job", () => {
     const again = () => boss.send(queue, job, { singletonKey: job.contributionId });
     // A second insert while the first still waits: pg-boss keeps one.
     expect(await again()).toBeNull();
-    // The sweep's upsert (jobs/reward-send.ts sendCopyCheck) raises the waiting job's priority
-    // once its post is due, in place.
-    expect(
-      await boss.upsert(queue, job, {
-        singletonKey: job.contributionId,
-        priority: 1,
-        match: "all",
-      }),
-    ).toMatchObject({ updated: 1, inserted: 0 });
-    const [raised] = await boss.findJobs(queue, { data: job });
+    // The sweep's send once the post is due (jobs/reward-send.ts sendCopyCheck): no second job,
+    // the waiting one raised in place.
+    expect(await queueCopyCheckOn(boss, queue, job, 1)).toBeNull();
+    const [raised, ...none] = await boss.findJobs(queue, { data: job });
+    expect(none).toEqual([]);
     expect((raised as { priority?: number } | undefined)?.priority).toBe(1);
     // Once it runs, the next part may wait behind it, and only one.
     const [running] = await boss.fetch(queue);
@@ -307,18 +299,63 @@ describe("a daily post's copy-check job", () => {
       { state: "retry", priority: 0 },
     ]);
     // pg-boss's default edits the newest match only: the retry would stay behind.
-    await boss.upsert(own, job, { singletonKey: job.contributionId, priority: 1 });
+    await boss.update({ name: own, options: { singletonKey: job.contributionId, priority: 1 } });
     expect(await waiting()).toEqual([
       { state: "created", priority: 1 },
       { state: "retry", priority: 0 },
     ]);
-    // jobs/reward-send.ts sendCopyCheck for a due post: every waiting job.
-    expect(
-      await boss.upsert(own, job, { singletonKey: job.contributionId, priority: 1, match: "all" }),
-    ).toMatchObject({ inserted: 0 });
+    // jobs/reward-send.ts for a due post: every waiting job, and no third one.
+    expect(await queueCopyCheckOn(boss, own, job, 1)).toBeNull();
     expect(await waiting()).toEqual([
       { state: "created", priority: 1 },
       { state: "retry", priority: 1 },
+    ]);
+  });
+
+  // pg-boss settles by id: a handler that outlived its job's expiry completes the job by id when
+  // it returns, whichever attempt holds it by then.
+  it("hands on a job of its own even when its own job went back to retry", async () => {
+    const own = `${queue}-stale`;
+    await boss.createQueue(own, {
+      policy: "stately",
+      retryLimit: 5,
+      retryDelay: 0,
+      expireInSeconds: 120,
+    });
+    const job = { communityId: randomUUID(), contributionId: randomUUID() };
+    await boss.send(own, job, { singletonKey: job.contributionId });
+    // The stale run's job expires while it runs (as the supervisor fails it): back to retry.
+    const [stale] = await boss.fetch(own);
+    if (!stale) throw new Error("no job");
+    await boss.fail(own, stale.id);
+    // The stale run commits its part and hands on the rest, the post now due.
+    await a.transaction(async (tx) => {
+      await queueCopyCheckOn(boss, own, job, 1, submissionQueueDb(tx));
+    });
+    const live = async () =>
+      (await boss.findJobs(own, { data: job }))
+        .filter((j) => j.state === "created" || j.state === "retry" || j.state === "active")
+        .map((j) => ({
+          id: j.id,
+          state: j.state,
+          priority: (j as { priority?: number }).priority,
+        }));
+    // A job of its own beside the one in retry, both due.
+    expect(await live()).toEqual(
+      expect.arrayContaining([
+        { id: stale.id, state: "retry", priority: 1 },
+        { id: expect.not.stringMatching(stale.id), state: "created", priority: 1 },
+      ]),
+    );
+    // A newer attempt takes the old job; the stale handler returns and pg-boss completes the old
+    // job by id; the newer attempt then fails, which finds the job already completed.
+    const [newer] = await boss.fetch(own);
+    expect(newer?.id).toBe(stale.id);
+    await boss.complete(own, stale.id);
+    await boss.fail(own, stale.id);
+    // The next part still waits: nothing a stale handler settles by id can take it.
+    expect(await live()).toEqual([
+      { id: expect.not.stringMatching(stale.id), state: "created", priority: 1 },
     ]);
   });
 

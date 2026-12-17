@@ -11,6 +11,7 @@ const m = vi.hoisted(() => ({
   options: [] as unknown[],
   signals: [] as unknown[],
   failCopySend: null as string | null,
+  copyCheckGrace: [] as unknown[],
   evaluation: { status: "not_ready", reason: "epoch_closed" } as Record<string, unknown>,
 }));
 vi.mock("../db.js", () => ({ db: { tag: "db" } }));
@@ -37,12 +38,10 @@ vi.mock("./queue.js", () => ({
       m.options.push(options);
       return "job";
     },
-    // The sweep's copy-check re-send for a due post: insert, or raise the waiting jobs' priority.
-    upsert: async (queue: string, data: unknown, options?: { singletonKey?: string }) => {
-      if (options?.singletonKey === m.failCopySend) throw new Error("queue down");
-      m.sent.push({ queue, data });
-      m.options.push({ upsert: options });
-      return { jobs: ["job"], updated: 0, inserted: 1 };
+    // A due post's copy-check send, after its insert: raise the post's waiting jobs in place.
+    update: async (request: { name: string; options?: unknown }) => {
+      m.options.push({ update: request });
+      return { jobs: [], updated: 0 };
     },
   },
 }));
@@ -54,7 +53,10 @@ vi.mock("./settle-jobs.js", () => ({ enqueueDueSettles: () => m.settles() }));
 vi.mock("../rewards/copy.js", () => ({
   openCopyEpochs: async () => [],
   reconcileEpoch: async () => undefined,
-  strandedCopyChecks: () => m.copyChecks(),
+  strandedCopyChecks: (_db: unknown, input: { graceMs: number }) => {
+    m.copyCheckGrace.push(input.graceMs);
+    return m.copyChecks();
+  },
   // Queues the evaluation it held back at the post's scoreAfter, and hands on the next part, both
   // in its transaction; records the signal it was given.
   runCopyCheck: async (
@@ -106,6 +108,7 @@ beforeEach(() => {
   m.options = [];
   m.signals = [];
   m.failCopySend = null;
+  m.copyCheckGrace = [];
   m.evaluation = { status: "not_ready", reason: "epoch_closed" };
 });
 
@@ -160,9 +163,17 @@ describe("hold-check jobs", () => {
       { queue: "daily-post-copy", data: k2 },
     ]);
     expect(m.options.slice(1)).toEqual([
-      { upsert: { singletonKey: "k1", priority: 1, match: "all" } },
-      { singletonKey: "k2" },
+      { singletonKey: "k1", priority: 1 },
+      {
+        update: {
+          name: "daily-post-copy",
+          options: { singletonKey: "k1", priority: 1, match: "all" },
+        },
+      },
+      { singletonKey: "k2", priority: 0 },
     ]);
+    // A short grace: a post admitted minutes before its week closes still gets a sweep.
+    expect(m.copyCheckGrace).toEqual([60_000]);
   });
 
   it("the recovery sweep logs a failed copy-check send and still sends the rest", async () => {
@@ -220,10 +231,18 @@ describe("hold-check jobs", () => {
       },
       { queue: "daily-post-copy", data: { communityId: "c1", contributionId: "k1" } },
     ]);
-    // A due post's next part raises any job of the post already waiting (match "all").
+    // A due post's next part is a job of its own, then raises any job of the post already
+    // waiting (match "all"), all in the run's transaction.
+    const db = { in: { tag: "tx" } };
     expect(m.options).toEqual([
-      { startAfter: new Date(5_000), db: { in: { tag: "tx" } } },
-      { upsert: { singletonKey: "k1", db: { in: { tag: "tx" } }, priority: 1, match: "all" } },
+      { startAfter: new Date(5_000), db },
+      { singletonKey: "k1", db, priority: 1 },
+      {
+        update: {
+          name: "daily-post-copy",
+          options: { singletonKey: "k1", db, priority: 1, match: "all" },
+        },
+      },
     ]);
   });
 
