@@ -21,6 +21,7 @@ import {
   communities,
   contributions,
   type Db,
+  dailyPosts,
   distributionPublications,
   epochPayoutDecisions,
   epochPublications,
@@ -405,6 +406,25 @@ function selectedView(d: Decision): SelectedV1 {
   };
 }
 
+type Withdrawn = NonNullable<ContributionRowV1["withdrawn"]>;
+
+// Organic's daily posts withdrawn before their score (rewards/daily-posts.ts retractDailyPost).
+// Only Organic's are asked, so an image running before migration 0024 never reads its tables.
+async function withdrawnPosts(tx: Db, ids: string[]): Promise<Map<string, Withdrawn>> {
+  if (ids.length === 0) return new Map();
+  const found = await tx
+    .select({
+      id: dailyPosts.contributionId,
+      reason: dailyPosts.retractionReason,
+      at: isoUs(dailyPosts.retractedAt),
+    })
+    .from(dailyPosts)
+    .where(and(inArray(dailyPosts.contributionId, ids), isNotNull(dailyPosts.retractedAt)));
+  return new Map(
+    found.map((r) => [r.id, { reason: r.reason as Withdrawn["reason"], at: r.at }] as const),
+  );
+}
+
 async function rows(
   tx: Db,
   epoch: EpochView,
@@ -414,11 +434,21 @@ async function rows(
   const ids = entries.map((e) => e.contributionId);
   const contribs = ids.length
     ? await tx
-        .select({ id: contributions.id, kind: contributions.kind, url: contributions.url })
+        .select({
+          id: contributions.id,
+          kind: contributions.kind,
+          url: contributions.url,
+          source: sql<string | null>`${rewardIntakes.capture}->>'source'`,
+        })
         .from(contributions)
+        .leftJoin(rewardIntakes, eq(rewardIntakes.contributionId, contributions.id))
         .where(inArray(contributions.id, ids))
     : [];
   const byId = new Map(contribs.map((c) => [c.id, c]));
+  const withdrawn = await withdrawnPosts(
+    tx,
+    contribs.flatMap((c) => (c.source === "organic_x_api" ? [c.id] : [])),
+  );
   const decisions = await decisionsById(
     tx,
     entries.flatMap((e) => (e.decisionId ? [e.decisionId] : [])),
@@ -432,6 +462,7 @@ async function rows(
     const d = e.state === "counted" && e.decisionId ? decisions.get(e.decisionId) : undefined;
     if (e.state === "counted" && !d) throw new Error(`read: decision ${e.decisionId} missing`);
     const wallet = wallets.get(e.memberId) ?? { wallet: null, wallet_status: "none" as const };
+    const gone = withdrawn.get(e.contributionId);
     return {
       id: e.contributionId,
       epoch: {
@@ -443,11 +474,12 @@ async function rows(
       member_id: e.memberId,
       ...wallet,
       kind: c.kind,
-      url: c.url,
+      url: gone ? null : c.url,
       raid_id: e.taskId,
       accepted_at: e.acceptedAt,
       state: e.state,
       selected: d ? selectedView(d) : null,
+      ...(gone ? { withdrawn: gone } : {}),
     };
   });
 }
@@ -1382,7 +1414,8 @@ export async function readContribution(
     return {
       ...row,
       community: { mint: community.mint },
-      text: content?.text ?? "",
+      // A withdrawn daily post keeps its record, not its words.
+      text: row.withdrawn ? "" : (content?.text ?? ""),
       capture: {
         source: capture.source,
         captured_at: dateUs(new Date(capture.capturedAt)),

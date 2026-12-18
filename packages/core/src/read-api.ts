@@ -185,10 +185,16 @@ function readApiSchemas(strict: boolean) {
     accepted_at: iso,
     state,
     selected: selected.nullable(),
+    // A daily post Organic withdrew before its score (the member deleted it on X, or Organic
+    // withdrew it): it is never scored. Added inside v1, present only on such a post, which is
+    // then served without its link (and, on its page, without its text).
+    withdrawn: obj({ reason: z.enum(["deleted", "withdrawn"]), at: iso }).optional(),
   };
   const rowRule = (o: { state: string; selected: unknown }) =>
     (o.state === "counted") === (o.selected !== null);
-  const row = obj(rowShape).refine(walletRule).refine(rowRule);
+  const withdrawnRule = (o: { withdrawn?: unknown; url: string | null }) =>
+    o.withdrawn === undefined || o.url === null;
+  const row = obj(rowShape).refine(walletRule).refine(rowRule).refine(withdrawnRule);
 
   const criterion = obj({ met: z.boolean(), note: z.string() });
   const revision = obj({
@@ -474,6 +480,8 @@ function readApiSchemas(strict: boolean) {
     })
       .refine(walletRule)
       .refine(rowRule)
+      .refine(withdrawnRule)
+      .refine((c) => c.withdrawn === undefined || c.text === "")
       .refine((c) => !strict || c.amendment !== undefined),
     // One wallet's leaf in a published epoch, with what the claim page needs to build the claim.
     claim: obj({

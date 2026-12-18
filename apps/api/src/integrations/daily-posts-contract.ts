@@ -136,8 +136,9 @@ export const POST_MAX_AGE_MS = 24 * 3_600_000;
 //   posted_at. A sequential id from before snowflakes reads as 2010, so it always passes;
 export const X_ACCOUNT_MIN_AGE_MS = 30 * 86_400_000;
 // - a member has at most this many daily posts counted in one reward week, whatever local_date
-//   says (a local day may start up to 14 hours from the UTC one);
-export const MAX_DAILY_POSTS_PER_WEEK = 7;
+//   says: one a local day, and a week of 168 hours touches eight local days anywhere but UTC (a
+//   local day may start up to 14 hours from the UTC one, so local dates alone would allow nine);
+export const MAX_DAILY_POSTS_PER_WEEK = 8;
 // - a reach snapshot counts only when Hyphae receives it within this long after its
 //   measured_at; a later one is kept and shown, never counted.
 export const REACH_MAX_DELAY_MS = 5 * 60_000;

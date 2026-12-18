@@ -17,6 +17,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readRaids } from "../http/read-raids.js";
+import { readContribution, readContributions } from "../http/read-service.js";
 import { loadScoreTarget } from "../jobs/score-route.js";
 import { ensureMember } from "../member-journey/ensure-member.js";
 import { activeRaids } from "../raid-alerts/alerts.js";
@@ -113,6 +114,18 @@ describe("an image running before migration 0024", () => {
       epochId: intake.epochId,
     });
     expect(effective.entries).toHaveLength(1);
+    // The public reads of that work, which look for a withdrawn daily post only among Organic's.
+    const page = await readContribution(db, intake.contributionId, now);
+    expect(page?.state).toBe("counted");
+    expect(page).not.toHaveProperty("withdrawn");
+    const list = await readContributions(
+      db,
+      lane.community.mint,
+      page?.epoch.index ?? 0,
+      { offset: 0, limit: 50 },
+      now,
+    );
+    expect(list?.contributions.map((c) => c.id)).toEqual([intake.contributionId]);
 
     const [raid] = await db
       .insert(tasks)

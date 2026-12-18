@@ -117,6 +117,24 @@ describe("the OpenAPI document", () => {
     expect(route.description).toContain("distributed_in");
   });
 
+  it("documents a withdrawn daily post on the contribution reads, as an optional field", () => {
+    type Props = { properties: Record<string, Props>; required?: string[] };
+    const schemas = doc.components.schemas as Record<string, Props>;
+    const listed = schemas.Contributions?.properties.contributions as unknown as { items: Props };
+    for (const shape of [schemas.Contribution, listed.items]) {
+      expect(Object.keys(shape?.properties.withdrawn?.properties ?? {}).sort()).toEqual([
+        "at",
+        "reason",
+      ]);
+      expect(shape?.required).not.toContain("withdrawn");
+    }
+    const paths = doc.paths as Record<string, { get?: Operation & { description?: string } }>;
+    expect(paths["/v1/contributions/{id}"]?.get?.description).toContain("`withdrawn`");
+    expect(
+      paths["/v1/communities/{mint}/epochs/{index}/contributions"]?.get?.description,
+    ).toContain("`withdrawn`");
+  });
+
   it("documents the member read with its own rules test and no selector", () => {
     const me = doc.paths["/member/v1/communities/{mint}/me"]?.get as Operation & {
       security?: unknown;
@@ -222,6 +240,7 @@ describe("the OpenAPI document", () => {
     for (const code of ["weekly_limit", "week_closing"])
       expect(JSON.stringify(admit?.responses["409"])).toContain(code);
     expect(admit?.description).toContain("`week_closing`");
+    expect(admit?.description).toContain("at most 8 per member in one reward week");
     expect(paths[`${base}/{contribution_id}`]?.get?.description).toContain("`retracted`");
     for (const code of ["x_account_too_new", "weekly_limit", "week_closing", "already_scored"])
       expect(JSON.stringify(schemas.DailyPostError)).toContain(`"${code}"`);

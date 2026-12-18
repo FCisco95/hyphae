@@ -44,6 +44,7 @@ import {
   dbClock,
   ensureEpochAt,
   latestEpoch,
+  lockCommunity,
   RewardConfigPayload,
   type RewardDeps,
   withCommunityLock,
@@ -280,8 +281,9 @@ export async function admitDailyPost(
         .limit(1);
       if (sameDay) return fail(409, "daily_limit");
       // A local day may start up to 14 hours from the UTC one, so local dates alone would let
-      // a member fit more than one post into a UTC day. Hyphae's own bound is per reward week;
-      // a retracted post still counts, as it does for its local day.
+      // a member fit more than one post into a UTC day. Hyphae's own bound is per reward week,
+      // the eight local days a week touches; a retracted post still counts, as it does for its
+      // local day.
       const [week] = await tx
         .select({ posts: count() })
         .from(dailyPosts)
@@ -560,12 +562,26 @@ export interface RetractInput {
 // post is never dispatched (beginDispatch), copy-checked (copy.ts runCopyCheck) or swept again,
 // so it has no decision and earns nothing. A repeat answers the same; the first reason stands.
 // The post still holds its member's day and its X post, as an admitted one does.
+// It locks the post's row before the community's, the order the copy check takes, so one that
+// meets a running check waits for it rather than deadlocking with it.
 export async function retractDailyPost(
   db: Db,
   input: RetractInput,
   deps: RewardDeps = {},
 ): Promise<Answer<DailyPostRetractionAnswer, 200>> {
-  return withCommunityLock(db, input.communityId, deps, async (tx, _community, now) => {
+  return db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({ id: dailyPosts.id })
+      .from(dailyPosts)
+      .where(
+        and(
+          eq(dailyPosts.communityId, input.communityId),
+          eq(dailyPosts.contributionId, input.contributionId),
+        ),
+      )
+      .for("no key update");
+    if (!locked) return fail(404, "not_found");
+    const { now } = await lockCommunity(tx, input.communityId, deps);
     const post = await dailyPostOf(tx, input.communityId, input.contributionId);
     if (!post) return fail(404, "not_found");
     const body: DailyPostRetractionAnswer = {

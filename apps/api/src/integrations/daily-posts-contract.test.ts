@@ -140,9 +140,9 @@ describe("the answers", () => {
 });
 
 describe("Hyphae's own bounds", () => {
-  it("are 30 days of X account age, seven daily posts a week and five minutes of reach delay", () => {
+  it("are 30 days of X account age, eight daily posts a week and five minutes of reach delay", () => {
     expect(X_ACCOUNT_MIN_AGE_MS).toBe(30 * 86_400_000);
-    expect(MAX_DAILY_POSTS_PER_WEEK).toBe(7);
+    expect(MAX_DAILY_POSTS_PER_WEEK).toBe(8);
     expect(REACH_MAX_DELAY_MS).toBe(5 * 60_000);
   });
 

@@ -477,6 +477,49 @@ describe("pilot amendments", () => {
   });
 });
 
+// A daily post Organic withdrew before its score: added inside v1, present only on such a post,
+// which is then served without its link or its text.
+describe("a withdrawn daily post", () => {
+  const withdrawn = { reason: "deleted", at: ts };
+  const post = { ...row, kind: "post", state: "pending", selected: null };
+
+  it("is marked on its row and its page, without its link or its text", () => {
+    const listed = { ...post, url: null, withdrawn };
+    expect(ok(ReadApiV1.contributions, { ...contributions, contributions: [listed] })).toBe(true);
+    expect(
+      ok(ReadApiV1.contribution, { ...contribution, ...listed, text: "", revisions: [] }),
+    ).toBe(true);
+    expect(
+      ok(ReadApiV1.contributions, { ...contributions, contributions: [{ ...post, withdrawn }] }),
+    ).toBe(false);
+    expect(
+      ok(ReadApiV1.contribution, { ...contribution, ...listed, text: "Gone.", revisions: [] }),
+    ).toBe(false);
+    for (const reason of ["withdrawn", "deleted"])
+      expect(
+        ok(ReadApiV1.contributions, {
+          ...contributions,
+          contributions: [{ ...listed, withdrawn: { reason, at: ts } }],
+        }),
+      ).toBe(true);
+    expect(
+      ok(ReadApiV1.contributions, {
+        ...contributions,
+        contributions: [{ ...listed, withdrawn: { reason: "other", at: ts } }],
+      }),
+    ).toBe(false);
+  });
+
+  it("is optional, strict and loose, and a consumer of an older api ignores it", () => {
+    expect(ok(ReadApiV1.contributions, { ...contributions, contributions: [post] })).toBe(true);
+    expect(ok(ReadApiV1.contribution, contribution)).toBe(true);
+    const listed = { ...post, url: null, withdrawn };
+    expect(ok(ReadApiV1Loose.contributions, { ...contributions, contributions: [listed] })).toBe(
+      true,
+    );
+  });
+});
+
 // The settle loop's decision (Organic design 2026-11-03): added inside v1, present only for an
 // epoch with a decision row.
 describe("payout decision", () => {

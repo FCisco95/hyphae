@@ -257,15 +257,26 @@ export async function withCommunityLock<T>(
   fn: (tx: Db, community: Community, now: Date) => Promise<T>,
 ): Promise<T> {
   return db.transaction(async (tx) => {
-    const [community] = await tx
-      .select()
-      .from(communities)
-      .where(eq(communities.id, communityId))
-      .for("no key update");
-    if (!community) throw new Error(`reward: community ${communityId} missing`);
-    const now = await (deps.clock ?? dbClock)(tx, communityId);
+    const { community, now } = await lockCommunity(tx, communityId, deps);
     return fn(tx, community, now);
   });
+}
+
+// The same lock and clock inside a transaction the caller already holds, for a writer that must
+// lock another row first (daily-posts.ts retractDailyPost: the post's row, as the copy check does).
+export async function lockCommunity(
+  tx: Db,
+  communityId: string,
+  deps: RewardDeps,
+): Promise<{ community: Community; now: Date }> {
+  const [community] = await tx
+    .select()
+    .from(communities)
+    .where(eq(communities.id, communityId))
+    .for("no key update");
+  if (!community) throw new Error(`reward: community ${communityId} missing`);
+  const now = await (deps.clock ?? dbClock)(tx, communityId);
+  return { community, now };
 }
 
 export async function latestEpoch(tx: Db, communityId: string): Promise<Epoch | undefined> {

@@ -14,7 +14,7 @@ import {
 } from "@hyphae/db";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { readContribution } from "../http/read-service.js";
+import { readContribution, readContributions } from "../http/read-service.js";
 import { dailyPostRequestHash } from "../integrations/daily-posts.js";
 import {
   type DailyPostRequest,
@@ -500,21 +500,29 @@ describe("admitDailyPost", () => {
     admitted(await s.admit(request(HOUR, { x_author_id: "783214" }), 2 * HOUR));
   });
 
-  // Local dates may run a day either side of UTC, so the daily limit alone
-  // lets up to nine through in a week.
-  it("admits at most seven daily posts per member in a week, whatever their local dates", async () => {
+  // A reward week of 168 hours touches eight local days for a member anywhere but UTC, so one
+  // post a local day is up to eight; local dates may run a day either side of UTC, so the daily
+  // limit alone would let a ninth through.
+  it("admits one post per local day for a member at UTC-5, eight in a week, and no ninth", async () => {
     const s = await lane();
     const me = {
       organic_user_id: randomUUID(),
       x_author_id: "1690000000000000777",
       x_handle: "weekly",
     };
+    // The week opens 2026-10-01T00:00Z, 19:00 on 09-30 in UTC-5: local 20:00 is 01:00Z next day.
+    const localDay = (d: number) =>
+      new Date(T0.getTime() + (d - 1) * DAY).toISOString().slice(0, 10);
     for (let d = 0; d < 7; d++) {
-      admitted(await s.admit(request(d * DAY + HOUR, me), d * DAY + 2 * HOUR));
+      const post = request(d * DAY + HOUR, { ...me, local_date: localDay(d) });
+      admitted(await s.admit(post, d * DAY + HOUR + MIN));
     }
-    // The eighth, on the week's last day under the next local date, passes the daily limit.
-    const eighth = request(6 * DAY + 3 * HOUR, { ...me, local_date: "2026-10-08" });
-    expect(await s.admit(eighth, 6 * DAY + 4 * HOUR)).toEqual({
+    // 10-07 local: 10:00 in UTC-5, before the week's last two hours.
+    const last = request(6 * DAY + 15 * HOUR, { ...me, local_date: "2026-10-07" });
+    expect(admitted(await s.admit(last, 6 * DAY + 15 * HOUR + MIN)).body.epoch_index).toBe(1);
+    // A ninth under the next local date passes the daily limit, not the weekly one.
+    const ninth = request(6 * DAY + 16 * HOUR, { ...me, local_date: "2026-10-08" });
+    expect(await s.admit(ninth, 6 * DAY + 16 * HOUR + MIN)).toEqual({
       status: 409,
       error: "weekly_limit",
     });
@@ -522,11 +530,13 @@ describe("admitDailyPost", () => {
       await t.db
         .select({ id: dailyPosts.id })
         .from(dailyPosts)
-        .where(eq(dailyPosts.xPostId, eighth.x_post_id)),
+        .where(eq(dailyPosts.xPostId, ninth.x_post_id)),
     ).toEqual([]);
     // Another member is not held by it, and the next week counts afresh.
-    admitted(await s.admit(request(6 * DAY + 3 * HOUR), 6 * DAY + 4 * HOUR));
-    const next = admitted(await s.admit(request(WEEK + HOUR, me), WEEK + 2 * HOUR));
+    admitted(await s.admit(request(6 * DAY + 16 * HOUR), 6 * DAY + 16 * HOUR + MIN));
+    const next = admitted(
+      await s.admit(request(WEEK + HOUR, { ...me, local_date: "2026-10-08" }), WEEK + 2 * HOUR),
+    );
     expect(next.body.epoch_index).toBe(2);
   });
 
@@ -732,6 +742,8 @@ describe("scoring a daily post", () => {
     const page = await readContribution(t.db, id, new Date(T0.getTime() + 2 * DAY));
     expect(ReadApiV1.contribution.parse(page)).toEqual(page);
     expect(page?.capture.source).toBe("organic_x_api");
+    expect(page).not.toHaveProperty("withdrawn");
+    expect(page?.text).not.toBe("");
   });
 
   it("counts only views measured in the post's first day, whenever it was admitted", async () => {
@@ -1428,6 +1440,21 @@ describe("retracting a daily post", () => {
       status: 200,
       body: { state: "retracted" },
     });
+    // The public reads mark it withdrawn and serve neither its link nor its text; the member's
+    // other post is served whole.
+    const kept = admitted(await s.admit(request(5 * HOUR), 5 * HOUR + MIN)).body.contribution_id;
+    const at = new Date(T0.getTime() + 2 * DAY);
+    const withdrawn = { reason: "deleted", at: "2026-10-01T02:00:00.000000Z" };
+    const page = await readContribution(t.db, id, at);
+    expect(ReadApiV1.contribution.parse(page)).toEqual(page);
+    expect(page).toMatchObject({ url: null, text: "", withdrawn, revisions: [] });
+    const list = await readContributions(t.db, s.community.mint, 1, { offset: 0, limit: 50 }, at);
+    expect(ReadApiV1.contributions.parse(list)).toEqual(list);
+    const listed = new Map(list?.contributions.map((c) => [c.id, c]));
+    expect(listed.get(id)).toMatchObject({ url: null, withdrawn });
+    expect(listed.get(kept)?.url).toMatch(/^https:\/\/x\.com\//);
+    expect(listed.get(kept)).not.toHaveProperty("withdrawn");
+    expect((await readContribution(t.db, kept, at))?.text).toContain("$MYCEL");
   });
 
   it("refuses once scoring began, and answers not_found for a post of another community", async () => {

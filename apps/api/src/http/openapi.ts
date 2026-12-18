@@ -195,7 +195,7 @@ export function openApiDocument() {
       ),
       "/v1/communities/{mint}/epochs/{index}/contributions": get(
         "An epoch's contributions",
-        "Audit rows in intake order, each with its selected judgement. Member eligibility checklists are private; published payment totals are on the epoch settlement.",
+        "Audit rows in intake order, each with its selected judgement. Member eligibility checklists are private; published payment totals are on the epoch settlement. A daily post Organic withdrew before its score carries `withdrawn` and no `url`.",
         "Contributions",
         [
           mint,
@@ -231,7 +231,7 @@ export function openApiDocument() {
       ),
       "/v1/contributions/{id}": get(
         "A contribution",
-        "One contribution with every judgement revision, correction and provenance. Member eligibility checklists are private.",
+        "One contribution with every judgement revision, correction and provenance. Member eligibility checklists are private. A daily post Organic withdrew before its score carries `withdrawn` (`deleted` or `withdrawn`, and when) and is served without its `url` or `text`; it is never scored.",
         "Contribution",
         [path("id", "The contribution id.", { type: "string", format: "uuid" })],
         "No such served contribution.",
@@ -354,7 +354,7 @@ export function openApiDocument() {
           description: [
             "While the daily-post switch is off every daily-post route answers 404 `not_enabled`, signed or not.",
             "Organic has already checked the post: the member's own proven X account (`x_author_id`), not a repost or reply, the coin's cashtag, posted today in the member's day (`local_date`), one a day, and the member's X account is at least 30 days old (Organic asks for no Organic-account waiting period). Hyphae trusts those checks only because the request is signed, and repeats the ones it can: the text names the coin's ticker as a cashtag (`no_ticker`), `posted_at` is within 5 minutes of the time inside the X post id (`posted_at_mismatch`) and at most 24 hours before Hyphae receives it (`post_too_old`), `local_date` is within a day of `posted_at`'s UTC date (`local_date_mismatch`), and the X account, by the time inside its id, is at least 30 days old at `posted_at` (`x_account_too_new`).",
-            "The community's current week must pin rules that take daily posts (`daily_posts_not_enabled` otherwise). The member is known by `organic_user_id`; no Telegram account is needed. One post per member and `local_date` (`daily_limit`), at most 7 per member in one reward week, whatever `local_date` says (`weekly_limit`), one member per X account (`x_account_taken`), and an X post is admitted once whatever the route (`duplicate_post`).",
+            "The community's current week must pin rules that take daily posts (`daily_posts_not_enabled` otherwise). The member is known by `organic_user_id`; no Telegram account is needed. One post per member and `local_date` (`daily_limit`), at most 8 per member in one reward week (one a local day: a week touches eight), whatever `local_date` says (`weekly_limit`), one member per X account (`x_account_taken`), and an X post is admitted once whatever the route (`duplicate_post`).",
             "The post is admitted into the reward week by Hyphae's clock, with no timing decay, and scored after `scores_after`: 24 hours after admission, or 2 hours before the week closes if that is sooner. In the week's last 2 hours a post is refused with 409 `week_closing` and nothing is written: send the same request again once the week has turned (still within 24 hours of `posted_at`), and it is admitted into the new week with a full day before its score.",
             "The latest reach snapshot (by `measured_at`) received before the score, and within 5 minutes of its `measured_at`, sets the reach bonus; none means no bonus, never a penalty. The scorer never sees reach.",
             "Signed like the raid route: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>` over `POST\\n<path>\\n<ts>\\n<SHA-256 of the raw body>`, the path without a query string; `ts` within 60 seconds of Hyphae's clock. Idempotent per community and `idempotency_key`: the same body (canonical JSON, `reach` left out) returns the first answer, another body 409 `idempotency_conflict`. A retry carrying a fresher `reach` is the same request: it answers the first 201 and its snapshot is not stored (send it to the reach route).",

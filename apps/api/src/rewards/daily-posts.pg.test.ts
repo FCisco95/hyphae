@@ -18,6 +18,7 @@ import {
   admitDailyPost,
   type QueueCopyCheckIn,
   type QueueEvaluationIn,
+  retractDailyPost,
 } from "./daily-posts.js";
 
 const url = process.env.HYPHAE_TEST_PG_URL;
@@ -517,5 +518,66 @@ describe("the cross-week copy answer", () => {
     // Taken while the run's lock was still held.
     expect(h.state.released).toBe(false);
     await h.holder;
+  });
+});
+
+describe("a retraction that meets the post's running copy check", () => {
+  const fakes = {
+    sendEvaluationIn: async () => "evaluation",
+    sendCopyCheckIn: async () => "copy",
+  };
+  // Until some session waits on a row lock of daily_posts (the files run one at a time).
+  const lockWaitOnPosts = async () => {
+    for (let i = 0; i < 250; i++) {
+      const [row] = (await a.execute(
+        sql`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike '%daily_posts%'`,
+      )) as unknown as { n: number }[];
+      if ((row?.n ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("the retraction never waited on the post's row");
+  };
+
+  it("waits for the check, then retracts: neither deadlocks", async () => {
+    const c = await community();
+    const r = await send(a, c.id, request());
+    if (r.status !== 201) throw new Error(JSON.stringify(r));
+    const job = { communityId: c.id, contributionId: r.body.contribution_id };
+    // The check holds the post's row and reads its clock before it takes the community's.
+    let holding!: () => void;
+    const held = new Promise<void>((resolve) => {
+      holding = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const check = runCopyCheck(b, job, {
+      ...fakes,
+      clock: async () => {
+        holding();
+        await released;
+        return new Date();
+      },
+    });
+    await held;
+    const retraction = retractDailyPost(a, {
+      communityId: c.id,
+      contributionId: job.contributionId,
+      reason: "deleted",
+    });
+    await lockWaitOnPosts();
+    release();
+    const [checked, retracted] = await Promise.all([check, retraction]);
+    expect(checked).toBe("stored");
+    expect(retracted).toEqual({
+      status: 200,
+      body: { contribution_id: job.contributionId, state: "retracted" },
+    });
+    const [row] = await a
+      .select({ retractedAt: dailyPosts.retractedAt, checkedAt: dailyPosts.earlierCopyCheckedAt })
+      .from(dailyPosts)
+      .where(eq(dailyPosts.contributionId, job.contributionId));
+    expect(row).toMatchObject({ retractedAt: expect.any(Date), checkedAt: expect.any(Date) });
   });
 });
