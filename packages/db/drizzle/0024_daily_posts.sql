@@ -31,11 +31,14 @@ CREATE TABLE "daily_posts" (
 	"earlier_copy_of" uuid,
 	"earlier_copy_checked_at" timestamp (3) with time zone,
 	"earlier_copy_scanned_to" uuid,
+	"retracted_at" timestamp (3) with time zone,
+	"retraction_reason" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "daily_posts_hash" CHECK ("daily_posts"."request_hash" ~ '^[0-9a-f]{64}$'),
 	CONSTRAINT "daily_posts_x_ids" CHECK ("daily_posts"."x_post_id" ~ '^[1-9][0-9]{0,24}$' and "daily_posts"."x_author_id" ~ '^[1-9][0-9]{0,24}$'),
 	CONSTRAINT "daily_posts_copy_length" CHECK ("daily_posts"."copy_length" >= 0),
-	CONSTRAINT "daily_posts_earlier_copy" CHECK ("daily_posts"."earlier_copy_of" is null or "daily_posts"."earlier_copy_checked_at" is not null)
+	CONSTRAINT "daily_posts_earlier_copy" CHECK ("daily_posts"."earlier_copy_of" is null or "daily_posts"."earlier_copy_checked_at" is not null),
+	CONSTRAINT "daily_posts_retraction" CHECK (("daily_posts"."retracted_at" is null) = ("daily_posts"."retraction_reason" is null) and ("daily_posts"."retraction_reason" is null or "daily_posts"."retraction_reason" in ('deleted', 'withdrawn')))
 );
 --> statement-breakpoint
 CREATE TABLE "organic_members" (
@@ -59,7 +62,6 @@ ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_community_id_commu
 ALTER TABLE "organic_members" ADD CONSTRAINT "organic_members_member_id_members_id_fk" FOREIGN KEY ("member_id") REFERENCES "public"."members"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_post_reach_measured" ON "daily_post_reach" USING btree ("daily_post_id","measured_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_key" ON "daily_posts" USING btree ("community_id","idempotency_key");--> statement-breakpoint
-CREATE INDEX "daily_posts_order" ON "daily_posts" USING btree ("community_id","created_at","contribution_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_contribution" ON "daily_posts" USING btree ("contribution_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_member_day" ON "daily_posts" USING btree ("member_id","local_date");--> statement-breakpoint
 CREATE UNIQUE INDEX "daily_posts_x_post" ON "daily_posts" USING btree ("community_id","x_post_id");--> statement-breakpoint

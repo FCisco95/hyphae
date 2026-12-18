@@ -1381,10 +1381,11 @@ export const distributionPublicationEpochMembers = pgTable(
 );
 
 // A member's daily post that Organic checked and forwarded (contract addendum 2026-12-17). One row
-// per admitted post, written in the transaction that admits its contribution, never updated.
-// Organic answers for the checks; Hyphae keeps what it was told, keyed for the three limits: one
-// post per member and day (Organic's local date), one admission per X post, one member per X
-// account (checked under the community lock).
+// per admitted post, written in the transaction that admits its contribution; later only the
+// copy check's answer and progress and Organic's retraction are set on it. Organic answers for
+// the checks; Hyphae keeps what it was told, keyed for the limits: one post per member and day
+// (Organic's local date), one admission per X post, one member per X account (checked under the
+// community lock).
 export const dailyPosts = pgTable(
   "daily_posts",
   {
@@ -1422,16 +1423,18 @@ export const dailyPosts = pgTable(
       withTimezone: true,
       precision: 3,
     }),
-    // How far the copy check has read the earlier weeks, in admission order (created_at, then
-    // contribution): the last daily post it read. Each job reads a bounded part and the next one
-    // resumes here.
+    // How far the copy check has read the earlier weeks, in submission order (the community's
+    // contributions by submitted_at, then id): the last contribution it read. Each job reads a
+    // bounded part and the next one resumes here.
     earlierCopyScannedTo: uuid("earlier_copy_scanned_to").references(() => contributions.id),
+    // Organic's retraction (the post was deleted, or Organic withdrew it), recorded only before
+    // the post's scoring began: a retracted post is never scored, so it earns nothing.
+    retractedAt: timestamp("retracted_at", { withTimezone: true, precision: 3 }),
+    retractionReason: text("retraction_reason"),
     createdAt: createdAt(),
   },
   (t) => [
     uniqueIndex("daily_posts_key").on(t.communityId, t.idempotencyKey),
-    // The copy check walks a community's daily posts in admission order, a bounded part at a time.
-    index("daily_posts_order").on(t.communityId, t.createdAt, t.contributionId),
     uniqueIndex("daily_posts_contribution").on(t.contributionId),
     uniqueIndex("daily_posts_member_day").on(t.memberId, t.localDate),
     uniqueIndex("daily_posts_x_post").on(t.communityId, t.xPostId),
@@ -1445,6 +1448,10 @@ export const dailyPosts = pgTable(
     check(
       "daily_posts_earlier_copy",
       sql`${t.earlierCopyOf} is null or ${t.earlierCopyCheckedAt} is not null`,
+    ),
+    check(
+      "daily_posts_retraction",
+      sql`(${t.retractedAt} is null) = (${t.retractionReason} is null) and (${t.retractionReason} is null or ${t.retractionReason} in ('deleted', 'withdrawn'))`,
     ),
   ],
 );

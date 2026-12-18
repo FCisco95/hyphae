@@ -1,5 +1,5 @@
 {
-  "id": "0f65db79-c072-4f26-aed0-883f75b73853",
+  "id": "e76c85f9-d4f9-4179-916f-6bc18a263607",
   "prevId": "d1a83e53-a540-496a-a5f4-f2eecc1d4093",
   "version": "7",
   "dialect": "postgresql",
@@ -457,6 +457,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "retracted_at": {
+          "name": "retracted_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "retraction_reason": {
+          "name": "retraction_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -483,33 +495,6 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "daily_posts_order": {
-          "name": "daily_posts_order",
-          "columns": [
-            {
-              "expression": "community_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "contribution_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -668,6 +653,10 @@
         "daily_posts_earlier_copy": {
           "name": "daily_posts_earlier_copy",
           "value": "\"daily_posts\".\"earlier_copy_of\" is null or \"daily_posts\".\"earlier_copy_checked_at\" is not null"
+        },
+        "daily_posts_retraction": {
+          "name": "daily_posts_retraction",
+          "value": "(\"daily_posts\".\"retracted_at\" is null) = (\"daily_posts\".\"retraction_reason\" is null) and (\"daily_posts\".\"retraction_reason\" is null or \"daily_posts\".\"retraction_reason\" in ('deleted', 'withdrawn'))"
         }
       },
       "isRLSEnabled": false
