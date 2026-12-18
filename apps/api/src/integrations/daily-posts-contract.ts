@@ -2,7 +2,8 @@ import { z } from "zod";
 
 // The daily-post contract with Organic (private addendum 2026-12-17). Organic checks a member's
 // own original X post (own proven account, not a repost or reply, the coin's cashtag, posted
-// today, one a day, X account at least 30 days old) and forwards it here, signed like every /v1/integrations call;
+// today, one a day, X account at least 30 days old) and forwards it here, signed like every
+// /v1/integrations call;
 // Hyphae admits it as a `post` contribution of the community's reward week and scores it against
 // the epoch's pinned rubric. The schemas below are the wire format, request and answer.
 
@@ -47,7 +48,8 @@ export type DailyPostRequest = z.infer<typeof DailyPostRequestSchema>;
 
 // pending: admitted, not scored yet (scoring waits for the reach window, `scores_after`).
 // scored: a decision exists. unscored: the reward week closed before a score; it earns nothing.
-export const DailyPostState = z.enum(["pending", "scored", "unscored"]);
+// retracted: Organic withdrew it before its score (the retraction call); it is never scored.
+export const DailyPostState = z.enum(["pending", "scored", "unscored", "retracted"]);
 
 export const DailyPostAcceptedSchema = z.strictObject({
   contribution_id: uuid,
@@ -67,6 +69,20 @@ export const DailyPostReachAnswerSchema = z.strictObject({
   before_score: z.boolean(),
 });
 export type DailyPostReachAnswer = z.infer<typeof DailyPostReachAnswerSchema>;
+
+// Organic withdraws a forwarded post before its score: the member deleted it on X, or Organic
+// withdrew it for a reason of its own. Hyphae then never scores it, and it earns nothing. Once
+// scoring has begun the call is refused (already_scored): a score is corrected by an operator.
+export const DailyPostRetractionSchema = z.strictObject({
+  reason: z.enum(["deleted", "withdrawn"]),
+});
+export type DailyPostRetraction = z.infer<typeof DailyPostRetractionSchema>;
+
+export const DailyPostRetractionAnswerSchema = z.strictObject({
+  contribution_id: uuid,
+  state: z.literal("retracted"),
+});
+export type DailyPostRetractionAnswer = z.infer<typeof DailyPostRetractionAnswerSchema>;
 
 const storedReach = z.strictObject({
   impressions: count,
@@ -115,6 +131,17 @@ export const POSTED_AT_TOLERANCE_MS = 5 * 60_000;
 // A post is today's when Hyphae receives it within this long after posted_at.
 export const POST_MAX_AGE_MS = 24 * 3_600_000;
 
+// Hyphae's own bounds, whatever Organic checked:
+// - the X account (its id, a snowflake, carries its creation time) is at least this old at
+//   posted_at. A sequential id from before snowflakes reads as 2010, so it always passes;
+export const X_ACCOUNT_MIN_AGE_MS = 30 * 86_400_000;
+// - a member has at most this many daily posts counted in one reward week, whatever local_date
+//   says (a local day may start up to 14 hours from the UTC one);
+export const MAX_DAILY_POSTS_PER_WEEK = 7;
+// - a reach snapshot counts only when Hyphae receives it within this long after its
+//   measured_at; a later one is kept and shown, never counted.
+export const REACH_MAX_DELAY_MS = 5 * 60_000;
+
 // Every error code a daily-post route answers, in a `{ error }` body.
 export const DAILY_POST_ERRORS = [
   "bad_request",
@@ -122,6 +149,7 @@ export const DAILY_POST_ERRORS = [
   "post_too_old",
   "posted_at_mismatch",
   "local_date_mismatch",
+  "x_account_too_new",
   "unauthorized",
   "stale_request",
   "community_not_registered",
@@ -132,9 +160,11 @@ export const DAILY_POST_ERRORS = [
   "not_found",
   "idempotency_conflict",
   "daily_limit",
+  "weekly_limit",
   "duplicate_post",
   "x_account_taken",
   "reach_conflict",
+  "already_scored",
   "not_configured",
   "unavailable",
 ] as const;

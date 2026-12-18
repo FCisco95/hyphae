@@ -34,7 +34,7 @@ import {
 } from "../scoring/scorers.js";
 import { RewardConfigPayload, type RewardDeps, withCommunityLock } from "./config.js";
 import { earlierCopySettled, reconcileCopies } from "./copy.js";
-import { dailyReach, reachLine, withReach } from "./daily-posts.js";
+import { dailyPostRetracted, dailyReach, reachLine, withReach } from "./daily-posts.js";
 import { baseOf } from "./decisions.js";
 import { type Capture, type RewardIntake, scoreAfterOf } from "./intake.js";
 import type { Nomination } from "./slots.js";
@@ -214,6 +214,12 @@ export async function beginDispatch(
     if (now.getTime() >= epoch.closesAt.getTime()) {
       return { status: "not_ready", reason: "epoch_closed" };
     }
+    // A daily post Organic retracted is never scored (daily-posts.ts retractDailyPost), whatever
+    // its configuration; nothing comes back for it. Only daily posts read daily_posts.
+    const daily = (intake.capture as Capture).source === "organic_x_api";
+    if (daily && (await dailyPostRetracted(tx, contributionId))) {
+      return { status: "not_ready", reason: "retracted" };
+    }
     // A daily post waits for its reach window; the delayed job, the job that came early (it is
     // queued again for then: jobs/reward-jobs.ts evaluateReward) and the recovery sweep come back.
     const scoreAfter = scoreAfterOf(intake.capture);
@@ -226,7 +232,7 @@ export async function beginDispatch(
     if (
       payload.copy &&
       payload.rubric.dailyPost &&
-      (intake.capture as Capture).source === "organic_x_api" &&
+      daily &&
       !(await earlierCopySettled(tx, contributionId))
     ) {
       return { status: "not_ready", reason: "waiting_for_copy_check" };

@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  DAILY_POST_ERRORS,
   DailyPostAcceptedSchema,
   DailyPostRequestSchema,
+  DailyPostRetractionAnswerSchema,
+  DailyPostRetractionSchema,
   DailyPostStatusSchema,
+  MAX_DAILY_POSTS_PER_WEEK,
+  REACH_MAX_DELAY_MS,
   ReachSnapshotSchema,
+  X_ACCOUNT_MIN_AGE_MS,
   xIdTimeMs,
 } from "./daily-posts-contract.js";
 import { organicSignature, sha256Hex } from "./hmac.js";
@@ -127,6 +133,58 @@ describe("the answers", () => {
           scored_at: "2026-12-18T09:31:05.000000Z",
           counts_this_week: true,
         },
+        as_of: "2026-12-18T10:00:00.000000Z",
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("Hyphae's own bounds", () => {
+  it("are 30 days of X account age, seven daily posts a week and five minutes of reach delay", () => {
+    expect(X_ACCOUNT_MIN_AGE_MS).toBe(30 * 86_400_000);
+    expect(MAX_DAILY_POSTS_PER_WEEK).toBe(7);
+    expect(REACH_MAX_DELAY_MS).toBe(5 * 60_000);
+  });
+
+  it("name their refusals, and the retraction's", () => {
+    for (const code of ["x_account_too_new", "weekly_limit", "already_scored"]) {
+      expect(DAILY_POST_ERRORS).toContain(code);
+    }
+  });
+
+  it("read the example author's account time out of its id", () => {
+    expect(new Date(xIdTimeMs(EXAMPLE_REQUEST.x_author_id)).toISOString()).toBe(
+      "2023-08-11T13:59:33.338Z",
+    );
+  });
+});
+
+describe("the retraction", () => {
+  it("takes a reason, deleted or withdrawn, and nothing else", () => {
+    for (const reason of ["deleted", "withdrawn"]) {
+      expect(DailyPostRetractionSchema.parse({ reason })).toEqual({ reason });
+    }
+    for (const body of [{}, { reason: "spam" }, { reason: "deleted", note: "x" }, null]) {
+      expect(DailyPostRetractionSchema.safeParse(body).success).toBe(false);
+    }
+  });
+
+  it("answers the retracted state, which the status read also shows", () => {
+    const answer = {
+      contribution_id: "8d5c7a2e-1b3f-4c6d-9e8f-0a1b2c3d4e5f",
+      state: "retracted",
+    };
+    expect(DailyPostRetractionAnswerSchema.parse(answer)).toEqual(answer);
+    expect(
+      DailyPostStatusSchema.safeParse({
+        contribution_id: "8d5c7a2e-1b3f-4c6d-9e8f-0a1b2c3d4e5f",
+        x_post_id: EXAMPLE_REQUEST.x_post_id,
+        local_date: "2026-12-17",
+        epoch_index: 13,
+        state: "retracted",
+        scores_after: "2026-12-18T09:31:02.123456Z",
+        reach: null,
+        score: null,
         as_of: "2026-12-18T10:00:00.000000Z",
       }).success,
     ).toBe(true);

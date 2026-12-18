@@ -9,10 +9,11 @@ import { buildRewardConfigPayload } from "../rewards/config.js";
 import type { CopyCheckJob } from "../rewards/copy.js";
 import type { EvaluationTarget } from "../rewards/evaluation.js";
 import { createTestDb, seedRewardLane, T0 } from "../rewards/test-db.js";
-import { type DailyPostService, dailyPostService } from "./daily-posts.js";
+import { type DailyPostService, dailyPostRequestHash, dailyPostService } from "./daily-posts.js";
 import {
   DailyPostAcceptedSchema,
   DailyPostReachAnswerSchema,
+  DailyPostRetractionAnswerSchema,
   DailyPostStatusSchema,
 } from "./daily-posts-contract.js";
 import { organicSignature } from "./hmac.js";
@@ -142,6 +143,7 @@ describe("the daily-post routes with the switch off", () => {
       ["POST", postPath(lane.community.mint), request()],
       ["POST", `${postPath(lane.community.mint)}/${id}/reach`, {}],
       ["GET", `${postPath(lane.community.mint)}/${id}`, undefined],
+      ["POST", `${postPath(lane.community.mint)}/${id}/retract`, { reason: "deleted" }],
       ["POST", postPath("not a mint!"), { junk: true }],
     ] as const) {
       for (const sign of [true, false]) {
@@ -235,6 +237,43 @@ describe("the daily-post routes with the switch on", () => {
     expect(await other.json()).toEqual({ error: "idempotency_conflict" });
   });
 
+  // Organic re-reads the views before it retries a post whose first 201
+  // was lost. That retry is the same request: it gets the first answer, so Organic learns the
+  // contribution id, and its newer count goes to the reach route.
+  it("treats a retry with a refreshed reach count as the same request", async () => {
+    const reach = (impressions: number, measuredMs: number) => ({
+      impressions,
+      likes: 0,
+      reposts: 0,
+      replies: 0,
+      measured_at: new Date(NOW.getTime() - measuredMs).toISOString(),
+    });
+    const req = request({ reach: reach(10, 2 * 60_000) });
+    const first = await call("POST", postPath(lane.community.mint), req);
+    expect(first.status).toBe(201);
+    const body = await first.json();
+    const retry = await call("POST", postPath(lane.community.mint), {
+      ...req,
+      reach: reach(25, 60_000),
+    });
+    expect(retry.status).toBe(201);
+    expect(await retry.json()).toEqual(body);
+    const bare = { ...req };
+    delete (bare as { reach?: unknown }).reach;
+    const without = await call("POST", postPath(lane.community.mint), bare);
+    expect(without.status).toBe(201);
+    expect(await without.json()).toEqual(body);
+    expect(dailyPostRequestHash({ ...req, reach: reach(99, 0) })).toBe(dailyPostRequestHash(bare));
+    expect(dailyPostRequestHash({ ...bare, text: `${bare.text}!` })).not.toBe(
+      dailyPostRequestHash(bare),
+    );
+    // Only the first request's snapshot was stored; the retry's count was not.
+    const status = DailyPostStatusSchema.parse(
+      await (await call("GET", `${postPath(lane.community.mint)}/${body.contribution_id}`)).json(),
+    );
+    expect(status.reach).toMatchObject({ impressions: 10 });
+  });
+
   it("checks the signature before any parameter", async () => {
     const unsigned = await call("POST", postPath("not a mint!"), { junk: true }, { sign: false });
     expect(unsigned.status).toBe(401);
@@ -311,6 +350,34 @@ describe("the daily-post routes with the switch on", () => {
       score: null,
     });
     const missing = await call("GET", `${postPath(lane.community.mint)}/${randomUUID()}`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "not_found" });
+  });
+
+  it("retracts a post before its score, signed, with a reason", async () => {
+    const created = DailyPostAcceptedSchema.parse(
+      await (await call("POST", postPath(lane.community.mint), request())).json(),
+    );
+    const at = `${postPath(lane.community.mint)}/${created.contribution_id}`;
+    for (const bad of [{}, { reason: "spam" }, { reason: "deleted", extra: 1 }]) {
+      const r = await call("POST", `${at}/retract`, bad);
+      expect(r.status, JSON.stringify(bad)).toBe(400);
+      expect(await r.json()).toEqual({ error: "bad_request" });
+    }
+    const unsigned = await call("POST", `${at}/retract`, { reason: "deleted" }, { sign: false });
+    expect(unsigned.status).toBe(401);
+    const done = await call("POST", `${at}/retract`, { reason: "deleted" });
+    expect(done.status).toBe(200);
+    expect(done.headers.get("cache-control")).toBe("no-store");
+    expect(DailyPostRetractionAnswerSchema.parse(await done.json())).toEqual({
+      contribution_id: created.contribution_id,
+      state: "retracted",
+    });
+    const read = DailyPostStatusSchema.parse(await (await call("GET", at)).json());
+    expect(read).toMatchObject({ state: "retracted", score: null });
+    const missing = await call("POST", `${postPath(lane.community.mint)}/${randomUUID()}/retract`, {
+      reason: "deleted",
+    });
     expect(missing.status).toBe(404);
     expect(await missing.json()).toEqual({ error: "not_found" });
   });

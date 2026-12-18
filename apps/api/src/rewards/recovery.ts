@@ -1,6 +1,7 @@
 import {
   contributions,
   type Db,
+  dailyPosts,
   epochs,
   rewardConfigs,
   rewardDecisions,
@@ -57,6 +58,7 @@ export async function strandedWork(
     .select({
       communityId: rewardIntakes.communityId,
       contributionId: rewardIntakes.contributionId,
+      capture: rewardIntakes.capture,
     })
     .from(rewardIntakes)
     .innerJoin(epochs, eq(epochs.id, rewardIntakes.epochId))
@@ -117,6 +119,7 @@ export async function strandedWork(
       epochId: rewardNominations.epochId,
       state: rewardNominations.state,
       payload: rewardConfigs.payload,
+      capture: rewardIntakes.capture,
     })
     .from(rewardNominations)
     .innerJoin(epochs, eq(epochs.id, rewardNominations.epochId))
@@ -134,6 +137,27 @@ export async function strandedWork(
       ),
     );
 
+  // A daily post Organic retracted is never scored (daily-posts.ts retractDailyPost), so it is
+  // never stranded. Only when a daily post is among them is daily_posts read, so a database
+  // without migration 0024 is never asked.
+  const daily = [...intakes, ...nominations]
+    .filter((row) => (row.capture as { source?: string } | null)?.source === "organic_x_api")
+    .map((row) => row.contributionId);
+  const retracted = new Set(
+    daily.length === 0
+      ? []
+      : (
+          await db
+            .select({ contributionId: dailyPosts.contributionId })
+            .from(dailyPosts)
+            .where(
+              and(inArray(dailyPosts.contributionId, daily), isNotNull(dailyPosts.retractedAt)),
+            )
+        ).map((row) => row.contributionId),
+  );
+  const live = <T extends { contributionId: string }>(rows: T[]) =>
+    rows.filter((row) => !retracted.has(row.contributionId));
+
   // A dispatch still `dispatched` past the grace lost its in-flight recheck; the re-run moves it to
   // reconciliation without a call, even after the epoch closed.
   const stale = await db
@@ -149,7 +173,7 @@ export async function strandedWork(
 
   // Recording a round also touches the nomination, so the grace on updatedAt covers the round.
   const retrievals: StrandedWork["retrievals"] = [];
-  for (const n of nominations.filter((row) => row.state === "pending_evidence")) {
+  for (const n of live(nominations).filter((row) => row.state === "pending_evidence")) {
     const [last] = await db
       .select({ round: rewardRetrievals.round })
       .from(rewardRetrievals)
@@ -201,11 +225,11 @@ export async function strandedWork(
 
   return {
     evaluations: [
-      ...intakes.map((i) => ({
+      ...live(intakes).map((i) => ({
         communityId: i.communityId,
         target: { contributionId: i.contributionId },
       })),
-      ...nominations
+      ...live(nominations)
         .filter((n) => n.state === "ready")
         .map((n) => ({ communityId: n.communityId, target: { nominationId: n.id } })),
       ...stale.map((d) => ({

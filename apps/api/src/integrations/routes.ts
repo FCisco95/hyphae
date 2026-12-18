@@ -4,7 +4,11 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { tokenBucket } from "../member-auth/limits.js";
 import type { DailyPostService } from "./daily-posts.js";
-import { DailyPostRequestSchema, ReachSnapshotSchema } from "./daily-posts-contract.js";
+import {
+  DailyPostRequestSchema,
+  DailyPostRetractionSchema,
+  ReachSnapshotSchema,
+} from "./daily-posts-contract.js";
 import { type OrganicKey, verifyOrganic } from "./hmac.js";
 import { type PostRaidResult, type RaidRequest, RaidRequestSchema } from "./raids.js";
 import type { OrganicRulesTest } from "./rules-test.js";
@@ -28,7 +32,7 @@ export function integrationRoutes(deps: {
   const app = new Hono();
   // Per key, so a leaked key cannot sweep the public leaderboard's wallets quickly.
   const rulesTestAllowed = tokenBucket({ capacity: 120, refillPerMinute: 300, now });
-  // Per key, shared by the three daily-post routes (contract: 60 in a burst, 120 a minute).
+  // Per key, shared by the four daily-post routes (contract: 60 in a burst, 120 a minute).
   const dailyPostAllowed = tokenBucket({ capacity: 60, refillPerMinute: 120, now });
   // The signature is checked before any parameter, so an unsigned caller learns nothing.
   const signed = (c: Context, body: Uint8Array) => {
@@ -164,6 +168,23 @@ export function integrationRoutes(deps: {
       return answer(
         c,
         await (dailyPosts as DailyPostService).reach(gate.mint, gate.id, snapshot.data),
+      );
+    },
+  );
+  // Organic withdraws a forwarded post before its score (daily-posts-contract.ts).
+  app.post(
+    "/communities/:mint/daily-posts/:contribution_id/retract",
+    dailySwitch,
+    dailyBody,
+    async (c) => {
+      const body = new Uint8Array(await c.req.arrayBuffer());
+      const gate = dailyGate(c, body);
+      if ("refusal" in gate) return gate.refusal;
+      const retraction = DailyPostRetractionSchema.safeParse(jsonOf(body));
+      if (!retraction.success) return c.json({ error: "bad_request" }, 400, headers);
+      return answer(
+        c,
+        await (dailyPosts as DailyPostService).retract(gate.mint, gate.id, retraction.data),
       );
     },
   );

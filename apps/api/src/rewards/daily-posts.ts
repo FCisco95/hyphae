@@ -16,19 +16,25 @@ import {
   raidSubmissionReceipts,
   rewardConfigs,
   rewardDecisions,
+  rewardDispatches,
   rewardIntakes,
   tasks,
 } from "@hyphae/db";
-import { and, desc, eq, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, isNull, lte, ne, sql } from "drizzle-orm";
 import {
   type DailyPostAccepted,
   type DailyPostError,
   type DailyPostReachAnswer,
   type DailyPostRequest,
+  type DailyPostRetraction,
+  type DailyPostRetractionAnswer,
   type DailyPostStatus,
+  MAX_DAILY_POSTS_PER_WEEK,
   POST_MAX_AGE_MS,
   POSTED_AT_TOLERANCE_MS,
+  REACH_MAX_DELAY_MS,
   type ReachSnapshot,
+  X_ACCOUNT_MIN_AGE_MS,
   xIdTimeMs,
 } from "../integrations/daily-posts-contract.js";
 import { ensureOrganicMember, findOrganicMember } from "../member-journey/ensure-member.js";
@@ -127,6 +133,9 @@ function timingRefusal(request: DailyPostRequest, now: Date): Refusal | null {
   const utcDay = Math.floor(postedAt / DAY_MS);
   const localDay = Date.parse(`${request.local_date}T00:00:00Z`) / DAY_MS;
   if (Math.abs(localDay - utcDay) > 1) return fail(400, "local_date_mismatch");
+  // The account's own id says when it was made (a snowflake); a pre-snowflake id reads as 2010.
+  if (xIdTimeMs(request.x_author_id) > postedAt - X_ACCOUNT_MIN_AGE_MS)
+    return fail(400, "x_account_too_new");
   return null;
 }
 
@@ -193,7 +202,9 @@ export interface AdmitDailyPostInput {
   communityId: string;
   keyId: string;
   request: DailyPostRequest;
-  // sha256 of the request's canonical JSON: the idempotency key answers only the same request.
+  // sha256 of the request's canonical JSON without its reach (integrations/daily-posts.ts
+  // dailyPostRequestHash): the idempotency key answers only the same post, and a retry that
+  // carries a fresher view count is the same request.
   requestHash: string;
   // Absent only in tests that run the evaluation and the copy check themselves.
   queue?: QueueEvaluationIn;
@@ -262,6 +273,15 @@ export async function admitDailyPost(
         .where(and(eq(dailyPosts.memberId, known.id), eq(dailyPosts.localDate, request.local_date)))
         .limit(1);
       if (sameDay) return fail(409, "daily_limit");
+      // A local day may start up to 14 hours from the UTC one, so local dates alone would let
+      // a member fit more than one post into a UTC day. Hyphae's own bound is per reward week;
+      // a retracted post still counts, as it does for its local day.
+      const [week] = await tx
+        .select({ posts: count() })
+        .from(dailyPosts)
+        .innerJoin(rewardIntakes, eq(rewardIntakes.contributionId, dailyPosts.contributionId))
+        .where(and(eq(dailyPosts.memberId, known.id), eq(rewardIntakes.epochId, epoch.id)));
+      if ((week?.posts ?? 0) >= MAX_DAILY_POSTS_PER_WEEK) return fail(409, "weekly_limit");
     }
     // An X post is admitted once in a community, whichever route sent it first: a reward
     // intake, a raid receipt, or a contribution the legacy lane stored before the reward weeks
@@ -435,8 +455,19 @@ async function contextOf(tx: Db, contributionId: string) {
   return { ...row, payload: RewardConfigPayload.parse(row.payload) };
 }
 
-const stateOf = (decision: DecisionRow | undefined, closesAt: Date, now: Date) =>
-  decision ? "scored" : now.getTime() >= closesAt.getTime() ? "unscored" : "pending";
+const stateOf = (
+  post: DailyPostRow,
+  decision: DecisionRow | undefined,
+  closesAt: Date,
+  now: Date,
+): DailyPostStatus["state"] =>
+  decision
+    ? "scored"
+    : post.retractedAt
+      ? "retracted"
+      : now.getTime() >= closesAt.getTime()
+        ? "unscored"
+        : "pending";
 
 export interface ReachInput {
   communityId: string;
@@ -445,8 +476,9 @@ export interface ReachInput {
 }
 
 // A later reach snapshot. Under the community lock, so it is ordered against the post's first
-// decision: one that arrives before it can count (the latest measured_at does), one after it is
-// kept and shown only.
+// decision: one that arrives before it can count (the latest measured_at does, if it arrived
+// within REACH_MAX_DELAY_MS of it: dailyReach), one after it is kept and shown only. A retracted
+// post's snapshots are kept too.
 export async function addDailyPostReach(
   db: Db,
   input: ReachInput,
@@ -469,7 +501,7 @@ export async function addDailyPostReach(
       );
     const decision = await latestDecision(tx, post.contributionId);
     const { epoch } = await contextOf(tx, post.contributionId);
-    const state = stateOf(decision, epoch.closesAt, now);
+    const state = stateOf(post, decision, epoch.closesAt, now);
     if (same) {
       const equal =
         same.impressions === values.impressions &&
@@ -493,6 +525,67 @@ export async function addDailyPostReach(
   });
 }
 
+// Whether scoring of a daily post has begun: a decision, or a dispatch that may have reached the
+// model (any but one an operator proved was never sent). From then on a retraction is refused.
+async function scoringBegan(tx: Db, contributionId: string): Promise<boolean> {
+  if (await latestDecision(tx, contributionId)) return true;
+  const [dispatch] = await tx
+    .select({ id: rewardDispatches.id })
+    .from(rewardDispatches)
+    .where(
+      and(
+        eq(rewardDispatches.contributionId, contributionId),
+        ne(rewardDispatches.state, "not_sent_proven"),
+      ),
+    )
+    .limit(1);
+  return dispatch !== undefined;
+}
+
+export interface RetractInput {
+  communityId: string;
+  contributionId: string;
+  reason: DailyPostRetraction["reason"];
+}
+
+// Organic withdraws a forwarded post before its score (the member deleted it on X, or Organic
+// withdrew it). Under the community lock, so it is ordered against the post's dispatch: once
+// begun (beginDispatch, under the same lock) the retraction is refused, and once retracted the
+// post is never dispatched (beginDispatch), copy-checked (copy.ts runCopyCheck) or swept again,
+// so it has no decision and earns nothing. A repeat answers the same; the first reason stands.
+// The post still holds its member's day and its X post, as an admitted one does.
+export async function retractDailyPost(
+  db: Db,
+  input: RetractInput,
+  deps: RewardDeps = {},
+): Promise<Answer<DailyPostRetractionAnswer, 200>> {
+  return withCommunityLock(db, input.communityId, deps, async (tx, _community, now) => {
+    const post = await dailyPostOf(tx, input.communityId, input.contributionId);
+    if (!post) return fail(404, "not_found");
+    const body: DailyPostRetractionAnswer = {
+      contribution_id: post.contributionId,
+      state: "retracted",
+    };
+    if (post.retractedAt) return { status: 200, body };
+    if (await scoringBegan(tx, post.contributionId)) return fail(409, "already_scored");
+    await tx
+      .update(dailyPosts)
+      .set({ retractedAt: now, retractionReason: input.reason })
+      .where(eq(dailyPosts.id, post.id));
+    return { status: 200, body };
+  });
+}
+
+// Whether a daily post was retracted (beginDispatch's check, under the lock). Only Organic's
+// daily posts are asked, so other work never reads migration 0024's tables.
+export async function dailyPostRetracted(tx: Db, contributionId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ retractedAt: dailyPosts.retractedAt })
+    .from(dailyPosts)
+    .where(eq(dailyPosts.contributionId, contributionId));
+  return Boolean(row?.retractedAt);
+}
+
 export interface DailyReach {
   bps: bigint;
   // The snapshot the bonus used; null: none arrived before the score, so no bonus.
@@ -500,11 +593,12 @@ export interface DailyReach {
 }
 
 // The reach bonus of a daily post: the latest measured_at among the snapshots received before
-// its first decision and measured in the post's first day (the rubric's views in the first 24
-// hours; a later count is kept for display only). Null when the contribution is not Organic's
-// daily post or its pinned rubric has no daily-post rules, so every other contribution is scored
-// exactly as before and never reads a 0024 table: an image may run with MYCEL 1.4.0 pinned before
-// 0024 is applied.
+// its first decision, measured in the post's first day (the rubric's views in the first 24
+// hours) and received within REACH_MAX_DELAY_MS of their measured_at, so a count read later
+// cannot be labelled with an earlier time; any other snapshot is kept for display only. Null
+// when the contribution is not Organic's daily post or its pinned rubric has no daily-post rules,
+// so every other contribution is scored exactly as before and never reads a 0024 table: an image
+// may run with MYCEL 1.4.0 pinned before 0024 is applied.
 export async function dailyReach(
   tx: Db,
   intake: { contributionId: string; capture: unknown },
@@ -525,6 +619,7 @@ export async function dailyReach(
         eq(dailyPostReach.dailyPostId, post.id),
         eq(dailyPostReach.beforeScore, true),
         lte(dailyPostReach.measuredAt, windowEnd),
+        sql`${dailyPostReach.receivedAt} <= ${dailyPostReach.measuredAt} + interval '${sql.raw(String(REACH_MAX_DELAY_MS))} milliseconds'`,
       ),
     )
     .orderBy(desc(dailyPostReach.measuredAt))
@@ -594,7 +689,7 @@ export async function dailyPostStatus(
       x_post_id: post.xPostId,
       local_date: post.localDate,
       epoch_index: epoch.index,
-      state: stateOf(decision, epoch.closesAt, now),
+      state: stateOf(post, decision, epoch.closesAt, now),
       scores_after: usOf(scoreAfter),
       reach: newest
         ? {

@@ -44,9 +44,10 @@ const isDailyPost = (capture: unknown) => (capture as Capture).source === "organ
 // window around the daily post, so the work stays bounded.
 const editCap = (a: Post, b: Post) => (a.daily || b.daily ? Number.POSITIVE_INFINITY : undefined);
 
-// Daily posts a page, and pages one copy-check job reads before it hands the rest to a fresh job:
-// a page walks at most EARLIER_PAGE posts of the community's index in admission order, whatever
-// share of them could be copies, so one job's work is bounded and the whole history is read once.
+// Contributions a page, and pages one copy-check job reads before it hands the rest to a fresh
+// job: a page walks at most EARLIER_PAGE of the community's contributions in submission order,
+// whatever share of them could be copies, so one job's work is bounded and the whole history is
+// read once. The whole history grows with the community, as before; only each job is bounded.
 const EARLIER_PAGE = 500;
 const PAGES_PER_JOB = 4;
 
@@ -56,14 +57,18 @@ type Scan = { copyOf: string | null } | { scannedTo: string };
 const rowsOf = <T>(result: unknown): T[] =>
   (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows) as T[];
 
-// The earlier weeks' earning daily post this one repeats (MYCEL 1.4.0), read after `from` (the
-// last post an earlier job read, or null) in admission order (daily_posts.created_at, which is
-// the intake's accepted_at, then contribution id), at most `pages` pages. Every daily post of the
-// community's earlier weeks counts, with no history cutoff, when it earned: its latest decision
-// that counted toward its week's allocation has points. Only posts whose stored copy length
-// (daily_posts.copy_length, copyKey's) could make them a copy at this threshold are compared; a
-// change to copyNormalize needs those lengths recomputed. The earliest match is the one. Those
-// weeks closed before this post's week opened, so what is read here never changes.
+// The earlier weeks' earning post this daily post repeats (MYCEL 1.4.0: "a copy of another post
+// or of your own earlier one" earns zero): a daily post, a raid reply or quote, any work admitted
+// into a reward week, read after `from` (the last contribution an earlier job read, or null) in
+// submission order (contributions.submitted_at, the intake's accepted_at for every reward
+// admission, then id), at most `pages` pages. Every post of the community's earlier weeks counts,
+// with no history cutoff, when it earned: its latest decision that counted toward its week's
+// allocation has points. Work the legacy lane stored before the reward weeks has no intake and
+// never earned, so it is walked and skipped. A daily post's stored copy length
+// (daily_posts.copy_length, copyKey's) rules it out before its text is read; a change to
+// copyNormalize needs those lengths recomputed. Other work is normalized here, a page at a time.
+// The earliest match is the one. Those weeks closed before this post's week opened, so what is
+// read here never changes.
 async function scanEarlier(
   tx: Db,
   communityId: string,
@@ -80,64 +85,76 @@ async function scanEarlier(
   let after = from;
   for (let read = 0; read < limits.pages; read++) {
     limits.signal?.throwIfAborted();
-    // The page: the next posts in admission order, from the index daily_posts_order. The keyset
-    // is the stored post's own row, so a page boundary never rounds. Every query below reads only
-    // this page's posts by their keys, so a page's work never grows with the history.
-    const walked: { contributionId: string; copyLength: number }[] = await tx
-      .select({ contributionId: dailyPosts.contributionId, copyLength: dailyPosts.copyLength })
-      .from(dailyPosts)
+    // The page: the community's next contributions in submission order, from the index
+    // contributions_community_submitted. The keyset is the stored contribution's own row, so a
+    // page boundary never rounds. Every query below reads only this page's contributions by their
+    // keys, so a page's work never grows with the history.
+    const mark = after
+      ? sql`(select c.submitted_at from ${contributions} c where c.id = ${after}::uuid)`
+      : undefined;
+    const walked: { id: string }[] = await tx
+      .select({ id: contributions.id })
+      .from(contributions)
       .where(
         and(
-          eq(dailyPosts.communityId, communityId),
-          lt(dailyPosts.createdAt, before),
+          eq(contributions.communityId, communityId),
+          lt(contributions.submittedAt, before),
+          mark ? sql`${contributions.submittedAt} >= ${mark}` : undefined,
           after
-            ? sql`(${dailyPosts.createdAt}, ${dailyPosts.contributionId}) > (select p.created_at, p.contribution_id from ${dailyPosts} p where p.contribution_id = ${after}::uuid)`
+            ? sql`(${contributions.submittedAt}, ${contributions.id}) > (select c.submitted_at, c.id from ${contributions} c where c.id = ${after}::uuid)`
             : undefined,
         ),
       )
-      .orderBy(asc(dailyPosts.createdAt), asc(dailyPosts.contributionId))
+      .orderBy(asc(contributions.submittedAt), asc(contributions.id))
       .limit(limits.pageSize);
     if (walked.length === 0) return { copyOf: null };
-    // Of those, the ones long enough to be this post's original; of those, the ones that earned
-    // and their texts, one index probe each (a lateral lookup per post, which the planner cannot
-    // turn into a scan of either table): the latest revision that counts toward its week, from
-    // reward_decisions_allocation_revision, and the text by primary key. Posts admitted before
-    // this week opened belong to weeks that closed by then.
-    const sized = walked
-      .filter((w) => w.copyLength >= lowest && w.copyLength <= highest)
-      .map((w) => w.contributionId);
-    const textOf = new Map(
-      sized.length === 0
-        ? []
-        : rowsOf<{ id: string; text: string }>(
-            await tx.execute(sql`
-              select w.id, x.text
-              from unnest(array[${sql.join(
-                sized.map((id) => sql`${id}::uuid`),
-                sql`, `,
-              )}]) as w(id)
-              cross join lateral (
-                select d.point_units from ${rewardDecisions} d
-                where d.contribution_id = w.id and d.affects_allocation
-                order by d.revision desc
-                limit 1
-              ) p
-              cross join lateral (
-                select c.text from ${contributions} c where c.id = w.id limit 1
-              ) x
-              where p.point_units > 0`),
-          ).map((c) => [c.id, c.text]),
+    // Of those, the ones that earned in a week closed before this one opened, with their texts,
+    // one index probe each (a lateral lookup per contribution, which the planner cannot turn into
+    // a scan of any table): the intake's week, the latest revision that counts toward it (from
+    // reward_decisions_allocation_revision), a daily post's stored length, and the text by
+    // primary key, read only for one that could be this post's original.
+    const earned = rowsOf<{ id: string; text: string; daily: boolean }>(
+      await tx.execute(sql`
+        select w.id, x.text, (d.copy_length is not null) as daily
+        from unnest(array[${sql.join(
+          walked.map((w) => sql`${w.id}::uuid`),
+          sql`, `,
+        )}]) as w(id)
+        cross join lateral (
+          select e.closes_at from ${rewardIntakes} i
+          join ${epochs} e on e.id = i.epoch_id
+          where i.contribution_id = w.id
+          limit 1
+        ) k
+        cross join lateral (
+          select r.point_units from ${rewardDecisions} r
+          where r.contribution_id = w.id and r.affects_allocation
+          order by r.revision desc
+          limit 1
+        ) p
+        left join lateral (
+          select dp.copy_length from ${dailyPosts} dp where dp.contribution_id = w.id limit 1
+        ) d on true
+        cross join lateral (
+          select c.text from ${contributions} c where c.id = w.id limit 1
+        ) x
+        where p.point_units > 0
+          and k.closes_at <= ${before.toISOString()}::timestamptz
+          and (d.copy_length is null or d.copy_length between ${lowest} and ${highest})`),
     );
-    for (const { contributionId } of walked) {
-      const text = textOf.get(contributionId);
-      if (text === undefined) continue;
-      const earlier: Post = { contributionId, key: copyKey(text), daily: true };
+    const textOf = new Map(earned.map((e) => [e.id, e]));
+    for (const { id } of walked) {
+      const found = textOf.get(id);
+      if (found === undefined) continue;
+      const earlier: Post = { contributionId: id, key: copyKey(found.text), daily: found.daily };
+      const chars = earlier.key.chars.length;
+      if (chars < lowest || chars > highest) continue;
       if (isCopyKey(post.key, earlier.key, thresholdBps, editCap(post, earlier))) {
-        return { copyOf: contributionId };
+        return { copyOf: id };
       }
     }
     if (walked.length < limits.pageSize) return { copyOf: null };
-    after = (walked[walked.length - 1] as { contributionId: string }).contributionId;
+    after = (walked[walked.length - 1] as { id: string }).id;
   }
   return { scannedTo: after as string };
 }
@@ -200,6 +217,7 @@ export async function runCopyCheck(
         id: dailyPosts.id,
         checkedAt: dailyPosts.earlierCopyCheckedAt,
         scannedTo: dailyPosts.earlierCopyScannedTo,
+        retractedAt: dailyPosts.retractedAt,
       })
       .from(dailyPosts)
       .where(
@@ -209,7 +227,8 @@ export async function runCopyCheck(
         ),
       )
       .for("no key update");
-    if (!row || row.checkedAt) return "skipped";
+    // A retracted post is never scored, so its answer is never needed.
+    if (!row || row.checkedAt || row.retractedAt) return "skipped";
     const [intake] = await tx
       .select({
         capture: rewardIntakes.capture,
@@ -303,10 +322,10 @@ export async function runCopyCheck(
 }
 
 // Daily posts whose copy answer is still missing a grace after admission, in weeks still open,
-// under a configuration that needs one: their copy-check job was lost, so the sweep queues it
-// again (the queue keeps one created job per post, and a run resumes from the stored progress). A
-// database without migration 0024, or where no configuration has daily posts, is never asked
-// for daily_posts, so the sweep runs as before.
+// under a configuration that needs one, and not retracted: their copy-check job was lost, so the
+// sweep queues it again (the queue keeps one created job per post, and a run resumes from the
+// stored progress). A database without migration 0024, or where no configuration has daily
+// posts, is never asked for daily_posts, so the sweep runs as before.
 export async function strandedCopyChecks(
   db: Db,
   input: { now: Date; graceMs: number },
@@ -332,6 +351,7 @@ export async function strandedCopyChecks(
     .where(
       and(
         isNull(dailyPosts.earlierCopyCheckedAt),
+        isNull(dailyPosts.retractedAt),
         eq(epochs.status, "open"),
         gt(epochs.closesAt, input.now),
         lte(rewardIntakes.acceptedAt, new Date(input.now.getTime() - input.graceMs)),
@@ -393,7 +413,7 @@ export async function reconcileCopies(
   const rule = payload?.copy;
   if (!rule) return;
   // Under a rubric with daily posts, a daily post is also compared with the earlier weeks'
-  // earning daily posts; everything else keeps the rule within its epoch.
+  // earning posts of every kind; everything else keeps the rule within its epoch.
   const acrossWeeks = payload.rubric.dailyPost !== undefined;
 
   // A re-entry is a post of this epoch like any other: it carries new text and earns points here.
@@ -487,7 +507,7 @@ export async function reconcileCopies(
         expectedRevision: latest.revision,
         changes: { flags: withSpam(base.flags as RewardFlag[]) },
         reason: earlierWeek
-          ? `Copy: this post is at least ${rule.thresholdBps / 100}% the same as a daily post of an earlier week that earned points. Only the first earns.`
+          ? `Copy: this post is at least ${rule.thresholdBps / 100}% the same as a post of an earlier week that earned points. Only the first earns.`
           : `Copy: this post is at least ${rule.thresholdBps / 100}% the same as an earlier post of this epoch that earned points. Only the first earns.`,
         evidenceRefs: [`contribution:${original}`],
         actor: COPY_ACTOR,

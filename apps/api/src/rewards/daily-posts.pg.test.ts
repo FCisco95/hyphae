@@ -405,9 +405,10 @@ describe("the cross-week copy answer", () => {
       if (r.status !== 201) throw new Error(JSON.stringify(r));
       earlier.push(r.body.contribution_id);
     }
+    // The walk reads the community's contributions in submission order.
     for (const [i, id] of earlier.entries()) {
       await a.execute(
-        sql`update daily_posts set created_at = now() - make_interval(hours => ${10 - i}) where contribution_id = ${id}::uuid`,
+        sql`update contributions set submitted_at = now() - make_interval(hours => ${10 - i}) where id = ${id}::uuid`,
       );
     }
     const r = await send(a, c.id, request());

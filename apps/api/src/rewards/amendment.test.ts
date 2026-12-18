@@ -1,4 +1,5 @@
-import { promptTemplateHash, type RewardPurpose } from "@hyphae/core";
+import { readFileSync } from "node:fs";
+import { promptTemplateHash, type RewardPurpose, RubricSchema } from "@hyphae/core";
 import {
   epochs,
   rewardConfigAmendments,
@@ -81,11 +82,11 @@ const evalDeps = (clockMs: number) => ({
 });
 
 let artifact = 0;
-async function lane() {
+async function lane(payload = basePayload()) {
   const { community, member } = await seedCommunity(t.db);
   const boot = await bootstrapRewardEpochs(
     t.db,
-    { communityId: community.id, payload: basePayload(), opensAt: T0, proposedBy: "test" },
+    { communityId: community.id, payload, opensAt: T0, proposedBy: "test" },
     { clock: later(-3_600_000) },
   );
   const admitAt = async (clockMs: number) => {
@@ -225,6 +226,25 @@ describe("amendEpochPrompt: refusals", () => {
     const l = await lane();
     await expect(l.amend({ actor: "  " }, 30 * MIN)).rejects.toThrow(/actor/);
     await expect(l.amend({ reason: "" }, 30 * MIN)).rejects.toThrow(/reason/);
+  });
+
+  // Only a daily-post prompt can judge a week under a rubric with daily-post rules, and
+  // reward-eval/4 is the only one: such a week has no prompt to be amended to.
+  it("refuses every prompt for a week whose rubric has daily-post rules", async () => {
+    const daily = RubricSchema.parse(
+      JSON.parse(
+        readFileSync(new URL("../../../../docs/rubrics/mycel-1.4.0.json", import.meta.url), "utf8"),
+      ),
+    );
+    const l = await lane(buildRewardConfigPayload(daily, { copy: true }));
+    for (const promptVersion of ["reward-eval/1", "reward-eval/2"]) {
+      await expect(l.amend({ promptVersion }, 30 * MIN)).rejects.toThrow(/daily-post prompt/);
+    }
+    await expect(l.amend({ promptVersion: "reward-jev/1", registry }, 30 * MIN)).rejects.toThrow(
+      /daily-post prompt/,
+    );
+    await expect(l.amend({ promptVersion: "reward-eval/4" }, 30 * MIN)).rejects.toThrow(/already/);
+    expect(await amendmentsOf(l.community.id)).toHaveLength(0);
   });
 
   it("refuses a second amendment while the first has not taken effect", async () => {
