@@ -5,6 +5,8 @@ import {
   DailyPostAcceptedSchema,
   DailyPostReachAnswerSchema,
   DailyPostRequestSchema,
+  DailyPostRetractionAnswerSchema,
+  DailyPostRetractionSchema,
   DailyPostStatusSchema,
   ReachSnapshotSchema,
 } from "../integrations/daily-posts-contract.js";
@@ -61,6 +63,8 @@ const schemas = {
   OrganicReachSnapshot: ReachSnapshotSchema,
   OrganicDailyPostReach: DailyPostReachAnswerSchema,
   OrganicDailyPostStatus: DailyPostStatusSchema,
+  OrganicDailyPostRetraction: DailyPostRetractionSchema,
+  OrganicDailyPostRetracted: DailyPostRetractionAnswerSchema,
   DailyPostError: z.strictObject({ error: z.enum(DAILY_POST_ERRORS) }),
 };
 
@@ -349,10 +353,11 @@ export function openApiDocument() {
           summary: "Send a member's daily post from Organic (server to server)",
           description: [
             "While the daily-post switch is off every daily-post route answers 404 `not_enabled`, signed or not.",
-            "Organic has already checked the post: the member's own proven X account (`x_author_id`), not a repost or reply, the coin's cashtag, posted today in the member's day (`local_date`), one a day, and the member's X account is at least 30 days old (Organic asks for no Organic-account waiting period). Hyphae trusts those checks only because the request is signed, and repeats the ones it can: the text names the coin's ticker as a cashtag (`no_ticker`), `posted_at` is within 5 minutes of the time inside the X post id (`posted_at_mismatch`) and at most 24 hours before Hyphae receives it (`post_too_old`), and `local_date` is within a day of `posted_at`'s UTC date (`local_date_mismatch`).",
-            "The community's current week must pin rules that take daily posts (`daily_posts_not_enabled` otherwise). The member is known by `organic_user_id`; no Telegram account is needed. One post per member and `local_date` (`daily_limit`), one member per X account (`x_account_taken`), and an X post is admitted once whatever the route (`duplicate_post`).",
-            "The post is admitted into the reward week by Hyphae's clock, with no timing decay, and scored after `scores_after`: 24 hours after admission, or 2 hours before the week closes if that is sooner. The latest reach snapshot (by `measured_at`) received before the score sets the reach bonus; none means no bonus, never a penalty. The scorer never sees reach.",
-            "Signed like the raid route: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>` over `POST\\n<path>\\n<ts>\\n<SHA-256 of the raw body>`, the path without a query string; `ts` within 60 seconds of Hyphae's clock. Idempotent per community and `idempotency_key`: the same body (canonical JSON) returns the first answer, another body 409 `idempotency_conflict`.",
+            "Organic has already checked the post: the member's own proven X account (`x_author_id`), not a repost or reply, the coin's cashtag, posted today in the member's day (`local_date`), one a day, and the member's X account is at least 30 days old (Organic asks for no Organic-account waiting period). Hyphae trusts those checks only because the request is signed, and repeats the ones it can: the text names the coin's ticker as a cashtag (`no_ticker`), `posted_at` is within 5 minutes of the time inside the X post id (`posted_at_mismatch`) and at most 24 hours before Hyphae receives it (`post_too_old`), `local_date` is within a day of `posted_at`'s UTC date (`local_date_mismatch`), and the X account, by the time inside its id, is at least 30 days old at `posted_at` (`x_account_too_new`).",
+            "The community's current week must pin rules that take daily posts (`daily_posts_not_enabled` otherwise). The member is known by `organic_user_id`; no Telegram account is needed. One post per member and `local_date` (`daily_limit`), at most 7 per member in one reward week, whatever `local_date` says (`weekly_limit`), one member per X account (`x_account_taken`), and an X post is admitted once whatever the route (`duplicate_post`).",
+            "The post is admitted into the reward week by Hyphae's clock, with no timing decay, and scored after `scores_after`: 24 hours after admission, or 2 hours before the week closes if that is sooner. In the week's last 2 hours a post is refused with 409 `week_closing` and nothing is written: send the same request again once the week has turned (still within 24 hours of `posted_at`), and it is admitted into the new week with a full day before its score.",
+            "The latest reach snapshot (by `measured_at`) received before the score, and within 5 minutes of its `measured_at`, sets the reach bonus; none means no bonus, never a penalty. The scorer never sees reach.",
+            "Signed like the raid route: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>` over `POST\\n<path>\\n<ts>\\n<SHA-256 of the raw body>`, the path without a query string; `ts` within 60 seconds of Hyphae's clock. Idempotent per community and `idempotency_key`: the same body (canonical JSON, `reach` left out) returns the first answer, another body 409 `idempotency_conflict`. A retry carrying a fresher `reach` is the same request: it answers the first 201 and its snapshot is not stored (send it to the reach route).",
           ].join("\n\n"),
           security: [{ organicHmac: [] }],
           parameters: [mint],
@@ -361,7 +366,7 @@ export function openApiDocument() {
             "201": { description: "Admitted.", content: json("OrganicDailyPostAccepted") },
             "400": {
               description:
-                "A malformed request (`bad_request`), or `no_ticker`, `post_too_old`, `posted_at_mismatch`, `local_date_mismatch`.",
+                "A malformed request (`bad_request`), or `no_ticker`, `post_too_old`, `posted_at_mismatch`, `local_date_mismatch`, `x_account_too_new`.",
               content: json("DailyPostError"),
             },
             "401": {
@@ -379,7 +384,7 @@ export function openApiDocument() {
             },
             "409": {
               description:
-                "`idempotency_conflict`, `daily_limit`, `duplicate_post` or `x_account_taken`.",
+                "`idempotency_conflict`, `daily_limit`, `weekly_limit`, `duplicate_post` or `x_account_taken`; `week_closing` in the week's last 2 hours (send the same request again after the week turns).",
               content: json("DailyPostError"),
             },
             "413": { description: "A body over 16 KiB.", content: json("DailyPostError") },
@@ -398,7 +403,7 @@ export function openApiDocument() {
         get: {
           summary: "A daily post's score state (server to server, for Organic)",
           description: [
-            "`pending` until scored, `scored` with the effective decision (a later copy-rule or operator revision replaces an earlier one), `unscored` when the week closed first. `score.reach` is the snapshot the bonus used and `reach_bps` the bonus (10000 is none). Points are exact decimal strings.",
+            "`pending` until scored, `scored` with the effective decision (a later copy-rule or operator revision replaces an earlier one), `unscored` when the week closed first, `retracted` when Organic withdrew it before its score. `score.reach` is the snapshot the bonus used and `reach_bps` the bonus (10000 is none). Points are exact decimal strings.",
             "Signed over the empty body. 404 `not_found` for an id that is not a daily post of this community.",
           ].join("\n\n"),
           security: [{ organicHmac: [] }],
@@ -432,7 +437,7 @@ export function openApiDocument() {
         post: {
           summary: "Add a reach snapshot to a daily post (server to server, for Organic)",
           description: [
-            "Stores one snapshot of the post's public metrics. Send as many as useful within the first 24 hours; the one with the latest `measured_at` received before the score counts, and later ones are kept and shown but never change points. `before_score` says whether this one arrived in time.",
+            "Stores one snapshot of the post's public metrics. Send as many as useful within the first 24 hours; the one with the latest `measured_at` received before the score, and within 5 minutes of its `measured_at`, counts. Later or staler ones are kept and shown but never change points. `before_score` says whether this one arrived in time.",
             "Idempotent per post and `measured_at`: the same numbers again answer 200, different numbers 409 `reach_conflict`. `measured_at` may not precede `posted_at` or run ahead of Hyphae's clock by more than 60 seconds (`bad_request`).",
           ].join("\n\n"),
           security: [{ organicHmac: [] }],
@@ -456,6 +461,48 @@ export function openApiDocument() {
               content: json("DailyPostError"),
             },
             "409": { description: "`reach_conflict`.", content: json("DailyPostError") },
+            "429": { description: "Too many requests.", content: json("DailyPostError") },
+            "503": {
+              description: "`not_configured` or `unavailable`.",
+              content: json("DailyPostError"),
+            },
+          },
+        },
+      },
+      "/v1/integrations/communities/{mint}/daily-posts/{contribution_id}/retract": {
+        post: {
+          summary: "Retract a daily post before its score (server to server, for Organic)",
+          description: [
+            "Withdraws a forwarded post: `deleted` when the member deleted it on X, `withdrawn` for a reason of Organic's own. Hyphae then never scores it, it earns nothing, and its state reads `retracted`. It still counts toward the member's daily and weekly limits, and its X post stays admitted once.",
+            "Idempotent per post: retracting a retracted post answers 200 again. Once scoring has begun it is refused with 409 `already_scored`; a score is corrected by an operator.",
+            "Signed like the other daily-post routes: `Authorization: Organic-HMAC keyId=<id>, ts=<unix seconds>, sig=<hex>` over `POST\\n<path>\\n<ts>\\n<SHA-256 of the raw body>`.",
+          ].join("\n\n"),
+          security: [{ organicHmac: [] }],
+          parameters: [
+            mint,
+            path("contribution_id", "The id the daily post was admitted under.", {
+              type: "string",
+              format: "uuid",
+            }),
+          ],
+          requestBody: { required: true, content: json("OrganicDailyPostRetraction") },
+          responses: {
+            "200": { description: "Retracted.", content: json("OrganicDailyPostRetracted") },
+            "400": { description: "`bad_request`.", content: json("DailyPostError") },
+            "401": {
+              description: "A missing or wrong signature, or a stale ts.",
+              content: json("DailyPostError"),
+            },
+            "403": { description: "`community_not_registered`.", content: json("DailyPostError") },
+            "404": {
+              description: "`not_enabled` or `not_found`.",
+              content: json("DailyPostError"),
+            },
+            "409": {
+              description: "`already_scored`: scoring has begun.",
+              content: json("DailyPostError"),
+            },
+            "413": { description: "A body over 16 KiB.", content: json("DailyPostError") },
             "429": { description: "Too many requests.", content: json("DailyPostError") },
             "503": {
               description: "`not_configured` or `unavailable`.",

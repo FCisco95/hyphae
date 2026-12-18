@@ -1,5 +1,7 @@
 import type { Db } from "@hyphae/db";
 import { describe, expect, it } from "vitest";
+import type { DailyPostService } from "../integrations/daily-posts.js";
+import { integrationRoutes } from "../integrations/routes.js";
 import { docsRoutes } from "./docs.js";
 import { openApiDocument } from "./openapi.js";
 import { readRoutes } from "./routes.js";
@@ -163,6 +165,66 @@ describe("the OpenAPI document", () => {
     const text = JSON.stringify(doc.components.schemas.OrganicRulesTest);
     for (const field of ["rules_test", "passed_at", "not_linked"]) expect(text).toContain(field);
     for (const field of ["member_id", "telegram", "handle"]) expect(text).not.toContain(field);
+  });
+
+  it("documents every route the integration api serves, and no other", () => {
+    const integrations = integrationRoutes({
+      key: null,
+      postRaid: async () => ({ status: 503, error: "unavailable" }) as never,
+      memberRulesTest: async () => null,
+      dailyPosts: {} as DailyPostService,
+    });
+    const served = [
+      ...new Set(
+        integrations.routes
+          .filter((r) => r.method === "GET" || r.method === "POST")
+          .map((r) => `${r.method} /v1/integrations${r.path.replace(/:(\w+)/g, "{$1}")}`),
+      ),
+    ].sort();
+    const documented = Object.entries(doc.paths as Record<string, Record<string, unknown>>)
+      .filter(([path]) => path.startsWith("/v1/integrations/"))
+      .flatMap(([path, item]) => Object.keys(item).map((m) => `${m.toUpperCase()} ${path}`))
+      .sort();
+    expect(documented).toEqual(served);
+  });
+
+  it("documents the daily-post retraction, the admission's refusals and every error code", () => {
+    type Op = Operation & {
+      security?: unknown;
+      description?: string;
+      requestBody?: { content: Record<string, { schema: unknown }> };
+    };
+    const paths = doc.paths as Record<string, { get?: Op; post?: Op }>;
+    const base = "/v1/integrations/communities/{mint}/daily-posts";
+    const retract = paths[`${base}/{contribution_id}/retract`]?.post;
+    expect(retract?.security).toEqual([{ organicHmac: [] }]);
+    expect(retract?.description).toContain("Organic-HMAC");
+    expect(retract?.parameters?.map((p) => `${p.in}:${p.name}`)).toEqual([
+      "path:mint",
+      "path:contribution_id",
+    ]);
+    expect(retract?.requestBody?.content["application/json"]?.schema).toEqual({
+      $ref: "#/components/schemas/OrganicDailyPostRetraction",
+    });
+    expect(retract?.responses["200"]?.content?.["application/json"]?.schema).toEqual({
+      $ref: "#/components/schemas/OrganicDailyPostRetracted",
+    });
+    expect(Object.keys(retract?.responses ?? {}).sort()).toEqual(
+      ["200", "400", "401", "403", "404", "409", "413", "429", "503"].sort(),
+    );
+    expect(JSON.stringify(retract?.responses["409"])).toContain("already_scored");
+    const schemas = doc.components.schemas as Record<string, { properties?: object }>;
+    expect(JSON.stringify(schemas.OrganicDailyPostRetraction)).toContain('"withdrawn"');
+    expect(JSON.stringify(schemas.OrganicDailyPostRetracted)).toContain('"retracted"');
+
+    const admit = paths[base]?.post;
+    expect(JSON.stringify(admit?.responses["400"])).toContain("x_account_too_new");
+    for (const code of ["weekly_limit", "week_closing"])
+      expect(JSON.stringify(admit?.responses["409"])).toContain(code);
+    expect(admit?.description).toContain("`week_closing`");
+    expect(paths[`${base}/{contribution_id}`]?.get?.description).toContain("`retracted`");
+    for (const code of ["x_account_too_new", "weekly_limit", "week_closing", "already_scored"])
+      expect(JSON.stringify(schemas.DailyPostError)).toContain(`"${code}"`);
   });
 
   it("is served as JSON under /v1", async () => {
