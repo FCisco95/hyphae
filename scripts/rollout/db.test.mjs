@@ -326,6 +326,15 @@ const problemsOf = (res) => res.report?.problems ?? [];
 const names = (problems, want) =>
   problems.some((p) => (want instanceof RegExp ? want.test(p) : p === want));
 
+// The rehearsal is a gate, not a habit: CI runs it on the job's own Postgres service.
+test("the CI gate runs this rehearsal against its Postgres service", () => {
+  const ci = readFileSync(join(here, "..", "..", ".github", "workflows", "ci.yml"), "utf8");
+  assert.match(
+    ci,
+    /\n {8}run: pnpm test:rollout\n {8}env:\n {10}ROLLOUT_TEST_PG_URL: postgres:\/\/postgres:test@127\.0\.0\.1:5432\/postgres\n/,
+  );
+});
+
 test("the shipped script is pinned to 0024 and pins no production digest", () => {
   const src = readFileSync(SCRIPT, "utf8");
   const sha = execFileSync(process.execPath, [

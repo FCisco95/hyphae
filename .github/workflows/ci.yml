@@ -46,5 +46,11 @@ jobs:
         run: pnpm --filter @hyphae/api exec vitest run --config vitest.pg.config.ts
         env:
           HYPHAE_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/hyphae
+      # The migration rollout rehearsal (scripts/rollout), on the same service: each case makes
+      # its own database.
+      - name: test:rollout (Postgres 17)
+        run: pnpm test:rollout
+        env:
+          ROLLOUT_TEST_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
       - name: H-CONTRACT vectors (Python standard library)
         run: python3 tests/h_contract_vectors.py
