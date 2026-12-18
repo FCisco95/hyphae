@@ -334,10 +334,10 @@ describe("admitDailyPost", () => {
     });
   });
 
-  it("queues the copy check with priority when the post is due to be scored at once", async () => {
+  it("queues the copy check without priority: an admitted post is never due at once", async () => {
     const s = await lane();
     const queued: number[] = [];
-    for (const at of [HOUR, WEEK - HOUR]) {
+    for (const at of [HOUR, WEEK - 2 * HOUR - MIN]) {
       const req = request(at - MIN);
       admitted(
         await admitDailyPost(
@@ -356,8 +356,9 @@ describe("admitDailyPost", () => {
         ),
       );
     }
-    // A day to wait, then the week's last hours, when scores_after is admission itself.
-    expect(queued).toEqual([0, 1]);
+    // A day to wait, then a minute before the week's last two hours, when scores_after is the
+    // start of those hours: never admission itself, which those hours refuse (week_closing).
+    expect(queued).toEqual([0, 0]);
   });
 
   it("refuses what the request itself contradicts", async () => {
@@ -611,6 +612,46 @@ describe("admitDailyPost", () => {
     const s = await lane();
     const r = admitted(await s.admit(request(WEEK - 10 * HOUR), WEEK - 10 * HOUR + MIN));
     expect(r.body.scores_after).toBe(usOf(new Date(T0.getTime() + WEEK - 2 * HOUR)));
+  });
+
+  // A post admitted in the week's last two hours would be scored at once with almost no views.
+  // Hyphae refuses it and writes nothing; Organic sends the same request again once the week has
+  // turned, and it is admitted into the new week with a full day for its reach.
+  it("refuses the week's last two hours with week_closing, then admits the same request in the next week", async () => {
+    const s = await lane();
+    const req = request(WEEK - 2 * HOUR);
+    const counts = async () => ({
+      posts: (
+        await t.db
+          .select({ id: dailyPosts.id })
+          .from(dailyPosts)
+          .where(eq(dailyPosts.communityId, s.community.id))
+      ).length,
+      members: (
+        await t.db
+          .select({ id: organicMembers.id })
+          .from(organicMembers)
+          .where(eq(organicMembers.communityId, s.community.id))
+      ).length,
+      tasks: (
+        await t.db.select({ id: tasks.id }).from(tasks).where(eq(tasks.communityId, s.community.id))
+      ).length,
+    });
+    for (const at of [WEEK - 2 * HOUR, WEEK - 2 * HOUR + MIN, WEEK - MIN]) {
+      expect(await s.admit(req, at)).toEqual({ status: 409, error: "week_closing" });
+    }
+    expect(await counts()).toEqual({ posts: 0, members: 0, tasks: 0 });
+    // A minute before those hours is still this week's.
+    const before = admitted(
+      await s.admit(request(WEEK - 2 * HOUR - 2 * MIN), WEEK - 2 * HOUR - MIN),
+    );
+    expect(before.body.epoch_index).toBe(1);
+    // The same request after the turn, inside the post's 24 hours: the next week, a full day.
+    const again = admitted(await s.admit(req, WEEK + 5 * MIN));
+    expect(again.body).toMatchObject({
+      epoch_index: 2,
+      scores_after: usOf(new Date(T0.getTime() + WEEK + 5 * MIN + DAY)),
+    });
   });
 });
 
@@ -1034,7 +1075,7 @@ describe("scoring a daily post", () => {
 
   it("reports a post the week closed on before its score as unscored", async () => {
     const s = await lane();
-    const r = admitted(await s.admit(request(WEEK - HOUR - MIN), WEEK - HOUR));
+    const r = admitted(await s.admit(request(WEEK - 3 * HOUR), WEEK - 3 * HOUR + MIN));
     expect((await s.status(r.body.contribution_id, WEEK - MIN))?.state).toBe("pending");
     const after = await s.status(r.body.contribution_id, WEEK + MIN);
     expect(after).toMatchObject({ state: "unscored", score: null, epoch_index: 1 });

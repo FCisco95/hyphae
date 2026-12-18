@@ -161,6 +161,7 @@ export const DAILY_POST_ERRORS = [
   "idempotency_conflict",
   "daily_limit",
   "weekly_limit",
+  "week_closing",
   "duplicate_post",
   "x_account_taken",
   "reach_conflict",

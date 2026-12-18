@@ -147,7 +147,7 @@ describe("Hyphae's own bounds", () => {
   });
 
   it("name their refusals, and the retraction's", () => {
-    for (const code of ["x_account_too_new", "weekly_limit", "already_scored"]) {
+    for (const code of ["x_account_too_new", "weekly_limit", "already_scored", "week_closing"]) {
       expect(DAILY_POST_ERRORS).toContain(code);
     }
   });

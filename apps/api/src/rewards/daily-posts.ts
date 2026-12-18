@@ -117,6 +117,7 @@ export async function ensureDailyTask(tx: Db, communityId: string, now: Date): P
 
 // scoreAfterMinutes after admission, or closeMarginMinutes before the week closes if that is
 // sooner, never before admission: a post admitted late in the week is still scored inside it.
+// Admission refuses the last closeMarginMinutes (week_closing), so the margin always falls after it.
 export function scoreAfterFor(now: Date, closesAt: Date, rules: DailyPostRules): Date {
   const wait = now.getTime() + rules.scoreAfterMinutes * MINUTE_MS;
   const margin = closesAt.getTime() - rules.closeMarginMinutes * MINUTE_MS;
@@ -245,6 +246,11 @@ export async function admitDailyPost(
     const payload = RewardConfigPayload.parse(config.payload);
     const { rubric } = payload;
     if (!rubric.dailyPost || !rubric.ticker) return fail(403, "daily_posts_not_enabled");
+    // In the week's last closeMarginMinutes a post would be scored at once with almost no views.
+    // It is refused with nothing written; Organic sends the same request again once the week has
+    // turned (inside POST_MAX_AGE_MS), and it is admitted into the new week with a full day.
+    const closing = epoch.closesAt.getTime() - rubric.dailyPost.closeMarginMinutes * MINUTE_MS;
+    if (now.getTime() >= closing) return fail(409, "week_closing");
     if (!namesTicker(request.text, rubric.ticker)) return fail(400, "no_ticker");
     // The copy rule compares a daily post whole (copy.ts DAILY_POST_COPY_CHARS).
     const copyLength = copyKey(request.text).chars.length;
